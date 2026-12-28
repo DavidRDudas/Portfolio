@@ -3721,7 +3721,7 @@ const sideFogMats = [];
   const ctx = c.getContext('2d');
   const imgData = ctx.createImageData(8, 1024);
   for (let y = 0; y < 1024; y++) {
-    const yt = y / 1023;
+    const yt = 1 - y / 1023;   // canvas row 0 is the panel's TOP edge, so measure up from the bottom
     // peak slightly below mid (~0.45) so the haze sits on the horizon
     const d = (yt - 0.45) * 2.4;
     // smooth bell curve, max ~0.92 opacity, eased to exactly zero at the top
