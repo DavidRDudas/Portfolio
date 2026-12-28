@@ -22,6 +22,9 @@ const PORTFOLIO_SECTIONS = [
     title: "Languages & Compilers",
     blurb: "Language design and compiler engineering — rethinking how code is identified, changed, and trusted.",
     items: [
+      { title:"Axiom", cat:"3D Modeling Engine · Rust", img:"axiom.jpg",
+        desc:"A programmable 3D modeling engine. A model is a short program: change a dimension, and the engine rebuilds it and solves its hinges and constraints again. The same source drives a Windows desktop app, a command-line tool and a local MCP server for AI agents. It handles solid modeling, assemblies, collision checks on moving parts, path-traced renders like this one, and GLB and OBJ export. Open source under the MIT license, currently in alpha.",
+        tech:["Rust","3D Modeling","Language Design","Path Tracing","MCP"], link:"https://github.com/DavidRDudas/Axiom" },
       { title:"rigid", cat:"Programming Language · Rust", img:"rigidlang.png",
         desc:"A text-first, content-addressed language kernel: every definition is identified by the SHA-256 of its canonical form — local names erased, references replaced by the hashes of what they reference. The compiler keeps an exact dependency graph as a byproduct of compiling, so a rename can't silently change meaning, “what breaks if I touch this” is a query, tests re-run only when a dependency actually changed, and structured errors carry typed fixes a repair loop applies mechanically. Rust kernel with a spec, tutorial, in-browser WASM playground, workshop-paper draft, and a pre-registered study across five real Python codebases.",
         tech:["Rust","Compilers","Language Design","Content Addressing","WASM"], link:"https://rigid.sh" },
