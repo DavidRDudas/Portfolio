@@ -553,6 +553,22 @@
     #modal .modal-image { height: 160px; }
   }
 </style>
+<style>
+  /* the outdoors: how fine it's drawn, and the season, in the About panel */
+  #outdoors { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); }
+  #outdoors .section-label { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; font-family: var(--mono); font-size: 10px; font-weight: 500; letter-spacing: 0.14em; text-transform: uppercase; color: var(--muted); }
+  #outdoors #outdoors-rate { color: var(--ink-2); letter-spacing: 0.04em; text-transform: none; font-variant-numeric: tabular-nums; }
+  #outdoors .row { display: flex; flex-wrap: wrap; gap: 6px; }
+  #outdoors .row[hidden] { display: none; }
+  #outdoors .row:not([hidden]) + .row { margin-top: 6px; }
+  #outdoors button { flex: 1 1 auto; min-height: 34px; padding: 0 10px; background: rgba(255, 255, 255, 0.045); border: 1px solid var(--line-2); border-radius: 10px; color: var(--ink-2); font: inherit; font-size: 12px; white-space: nowrap; cursor: pointer; transition: background-color 0.18s ease, border-color 0.18s ease, color 0.18s ease; }
+  #outdoors button:hover { background: rgba(255, 255, 255, 0.09); border-color: var(--line-3); color: var(--ink); }
+  #outdoors button[aria-pressed="true"] { background: var(--amber-soft); border-color: var(--amber-line); color: var(--amber); }
+  #outdoors button:disabled { opacity: 0.5; cursor: default; }
+  #outdoors button:focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; }
+  #outdoors #outdoors-note { margin-top: 8px; font-size: 11.5px; }
+  #outdoors #outdoors-note:empty { display: none; }
+</style>
 </head>
 <body>
 
@@ -602,6 +618,12 @@
     </a>
   </div>
 
+  <div id="outdoors">
+    <div class="section-label"><span>Outdoors</span><span id="outdoors-rate"></span></div>
+    <div class="row" id="outdoors-detail" role="group" aria-label="How the outdoors is drawn"></div>
+    <div class="row" id="outdoors-season" role="group" aria-label="Season"></div>
+    <p id="outdoors-note" role="status"></p>
+  </div>
   <div class="hint-line"><span id="info-controls">Drag to look · Scroll to zoom<br>Press <kbd>I</kbd> to step inside · <kbd>H</kbd> to hide UI</span><br><a href="index.html" style="color:inherit;text-decoration:underline;opacity:.85">↩ Menu</a> · &copy; 2026 David Dudas. All rights reserved.</div>
 </div>
 
@@ -1331,8 +1353,9 @@ camera.position.copy(HOME_CAM);
 camera.updateProjectionMatrix();
 
 // -------- SNOW CAPS REGISTRY (declared early so any later mesh creation
-// can register white snow overlay meshes whose opacity tracks snowAccum) --
+// can register the snow that lies on them, see SNOW CAP) --
 const snowCaps = [];
+let campMelt = null;
 
 // -------- INTERACTIVE REGISTRY --------
 const interactives = []; // {mesh, key, label}
@@ -2595,6 +2618,609 @@ function vinylTexture() {
 }
 
 </script>
+<script type="text/x-world-part" data-label="Marking out the yard" data-weight="1">
+// ==========================================================
+// MEADOW — the outdoors beyond the yard, on devices with WebGPU
+// ==========================================================
+// meadow/meadow.js draws blade-by-blade grass, grown trees, a lake, the sky
+// and its weather into a canvas of its own: the picture in the top half and,
+// in the bottom half, how far away every part of it is. That canvas is the
+// first thing drawn into this scene, colors and depth both, so the cabin, the
+// animals, smoke and lamps stand in front of a hill or behind a blade of
+// grass as they should, and the rest of this file needs to know nothing
+// about it. The cliffs, the beach, the sea, the dock and the boat stay.
+// The old outdoors is still built and simply put away: without WebGPU, on
+// phones, or if anything goes wrong, it's what you see.
+// ==========================================================
+const meadow = (() => {
+  const REACH = 6000;            // how far the camera sees with the meadow in place
+  // how fine it's drawn, or 'off' for the plain outdoors: the loader picks
+  // (see OUTDOORS), and the About panel changes it
+  let asked = OUTDOORS;
+  const able = () => /^(fast|balanced|high)$/.test(asked) && !!navigator.gpu && !QUALITY.mobile && renderer.capabilities.isWebGL2;
+  const cannot = !navigator.gpu ? 'this browser has no WebGPU' : QUALITY.mobile ? 'phones and tablets keep the plain outdoors' : '';
+  const m = {
+    wanted: able(),
+    on: false, api: null, picture: null, begin, open, close, choose, frame, colorSky, roam, tread, pace, struggling,
+    cannot,                      // why this device can't have it at all, if so
+    why: cannot,                 // if it isn't on: what stopped it
+    get asked() { return asked; },
+    get detail() { return detail; },
+    // the snow out there, 0..1: how white the land is, and how deep it lies on the roofs
+    get whiteness() { return m.api.pack.cover; },
+    get snowDepth() { const p = m.api.pack; return Math.max(0, p.a * (1 - p.melt / 0.2)); },
+  };
+  let canvas = document.createElement('canvas');
+  let coming = null;             // the engine, on its way
+
+  // Where no grass grows: turned boxes [x, z, half width, half depth, cos, sin
+  // of the turn, how round, how soft the edge].
+  const at = (x, z, r, soft = 0.3) => [x, z, 0, 0, 1, 0, r, soft];
+  const YARD = [
+    [0, -1.35, 7.35, 8.8, 1, 0, 0.1, 0.3],                           // the cabin and its porch
+    ...[[0, 1.05], [0.15, 1.7], [0.48, 2.32], [0.92, 2.88], [1.48, 3.38], [2.12, 3.8]]
+      .map(([x, z]) => at(3.6 + x, 7 + z, 0.3, 0.16)),               // the stepping stones
+    at(-1.2, -16, 1.15, 0.9),                                        // the fire ring, and the warm ground round it
+    at(-1.2, -18.2, 0.35, 0.5), at(0.6, -15.2, 0.35, 0.5), at(-2.7, -14.9, 0.35, 0.5),   // the camp chairs
+    at(-5.3, -17, 1.6, 0.35),                                        // the tent
+    [10.6, 5.4, 0.95, 2.4, Math.cos(0.35), Math.sin(0.35), 0.15, 0.35],                 // the truck
+    [-3.7, -30.2, 1.9, 1.9, 1, 0, 0.1, 0.3],                         // the deck at the top of the stairs
+    at(1.8, 8.05, 0.45, 0.4),                                        // the chair by the front door
+    at(4.5, 11, 0.12, 1.5), at(-5.5, 12, 0.15, 1.6),                 // short round the mouse and the squirrel
+  ];
+  // Where no snow lies, in the same way: it drifts closer up to things than
+  // grass grows. A ninth number is how much of it does lie there, 0..1.
+  const SNOWLESS = [
+    [0, -1.55, 7, 8.55, 1, 0, 0, 0.27],                              // indoors and on the porch
+    ...[[0, 1.05], [0.15, 1.7], [0.48, 2.32], [0.92, 2.88], [1.48, 3.38], [2.12, 3.8]]
+      .map(([x, z]) => at(3.6 + x, 7 + z, 0.17, 0.2)),               // the stepping stones
+    at(-1.2, -16, 1.2, 1.1),                                         // the fire ring, and the warm ground round it
+    at(-1.2, -18.2, 0.1, 0.3), at(0.6, -15.2, 0.1, 0.3), at(-2.7, -14.9, 0.1, 0.3),      // the camp chairs
+    at(-5.3, -17, 1, 0.45),                                          // the tent
+    [10.6, 5.4, 0.65, 2.05, Math.cos(0.35), Math.sin(0.35), 0, 0.45],                     // under the truck
+    [-3.7, -30.2, 1.85, 1.85, 1, 0, 0, 0.2],                         // the deck at the top of the stairs
+    at(1.8, 7.6, 0.2, 0.3), at(2.6, 7.55, 0.15, 0.2),                // the chair and the pot by the front door
+    [...at(4.5, 11, 0.05, 0.9), 0.15], [...at(-5.5, 12, 0.05, 1), 0.3],   // a hollow round the mouse and the squirrel
+  ];
+  // Grown trees round the yard: [which one (or 'fir'), x, z, size]. None stands
+  // between the home view and the cabin, before the front door or over the sea.
+  const TREES = [
+    [0, -25, 5, 0.92], [3, -33, -9, 1.0], [2, -29.5, 17, 0.85], [8, -44, 10, 1.05], [1, -47, -17, 0.95], [5, -23, -17, 0.9],
+    [7, -58, 27, 1.15], [9, -36, 36, 0.9], [4, -66, -4, 1.1], [10, -52, 52, 1.05],
+    [6, 26, -14, 0.8], [1, 34, -3, 0.95], [2, 28, 9, 0.8], [11, 45, 12, 1.1], [3, 43, -18, 1.0], [5, 57, -6, 0.95],
+    [0, 62, 28, 1.15], [9, 40, 34, 0.85], [8, 78, 6, 1.05], [7, 86, 44, 1.1],
+    ['fir', -38, -20, 0.75], ['fir', -42, -12, 0.95], ['fir', -55, -20, 0.85], ['fir', -36, -1, 0.65], ['fir', 32, -21, 0.8],
+    ['fir', 37, -12, 0.95], ['fir', 52, -21, 0.9], ['fir', 68, -16, 1.0], ['fir', -74, -14, 1.0], ['fir', -82, 14, 0.95],
+  ];
+
+  // Fetches and starts the engine; the rest of the world is built meanwhile.
+  function begin() {
+    if (!m.wanted) return;
+    coming = new Promise((resolve, reject) => {
+      if (window.createMeadow) return resolve();
+      const s = document.createElement('script');
+      s.src = 'meadow/meadow.js?v=ed8b276b'; s.onload = resolve; s.onerror = () => reject(new Error('meadow.js did not load'));
+      document.head.appendChild(s);
+    }).then(() => createMeadow({ canvas, query: `q=${asked === '1' ? 'balanced' : asked}&sunaz=2.98${asked === 'fast' ? '&wq=fast' : ''}`, yard: YARD, snowless: SNOWLESS, trees: TREES, onFail: why => close(why) }))
+      .then(api => { if (!api) m.why = 'this browser offers no graphics device for WebGPU'; return api; })
+      .catch(err => { console.warn('The meadow could not start:', err); m.why = 'it could not start: ' + err.message; return null; });
+  }
+
+  // ---- its picture and depths, as the first thing drawn into the scene ----
+  const picture = new THREE.CanvasTexture(canvas);
+  picture.flipY = false; picture.generateMipmaps = false;
+  picture.minFilter = picture.magFilter = THREE.LinearFilter;
+  m.picture = picture;           // (the sea mirrors it)
+  const backdrop = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), new THREE.ShaderMaterial({
+    uniforms: { tMeadow: { value: picture }, uSize: { value: new THREE.Vector2(1, 1) }, uScreen: { value: new THREE.Vector2(1, 1) }, uNearFar: { value: new THREE.Vector3(0.1, 600, 6000) } },
+    vertexShader: 'void main() { gl_Position = vec4(position.xy, 0.0, 1.0); }',
+    fragmentShader: `
+      uniform highp sampler2D tMeadow;
+      uniform vec2 uSize, uScreen;      // the picture's size and the screen's, in pixels
+      uniform vec3 uNearFar;            // the camera's near and far; the farthest depth the picture tells
+      void main() {
+        vec2 p = vec2(gl_FragCoord.x, uScreen.y - gl_FragCoord.y) / uScreen * uSize;
+        vec3 c = texture2D(tMeadow, vec2(p.x, min(p.y, uSize.y - 0.5)) / vec2(uSize.x, uSize.y * 2.0)).rgb;
+        vec3 d = floor(texelFetch(tMeadow, ivec2(min(p, uSize - 0.5)) + ivec2(0, int(uSize.y)), 0).rgb * 255.0 + 0.5);
+        float z = max(dot(d, vec3(65536.0, 256.0, 1.0)) / 16777215.0 * uNearFar.z, uNearFar.x);
+        gl_FragDepth = clamp(uNearFar.y * (z - uNearFar.x) / (z * (uNearFar.y - uNearFar.x)), 0.0, 1.0);
+        gl_FragColor = vec4(c, 0.0);    // (no alpha: it has its own glow, so the bloom leaves it alone)
+      }`,
+    depthFunc: THREE.AlwaysDepth, blending: THREE.NoBlending,
+  }));
+  backdrop.renderOrder = -1000; backdrop.frustumCulled = false; backdrop.raycast = () => {};
+
+  // ---- putting the old outdoors away, and back ----
+  const away = new THREE.Group(), moved = [], stood = [];
+  away.visible = false;
+  const old = {};
+  function putAway() {
+    const gone = [skyDome, sun, moon, starsPoints, ...farRanges, forest, grass, fallingLeaves, ...window.snowGroundMeshes, ...farRocks];
+    scene.traverse(o => { if (o.material && (o.material === cloudMat || o.material === fieldMat || sideFogMats.includes(o.material))) gone.push(o); });
+    for (const o of gone) if (o && o.parent) { moved.push([o, o.parent]); away.add(o); }
+    scene.add(away);
+    // this ground is a little lower or higher than the old one
+    for (const a of yardAnimals) { stood.push([a, a.position.y]); a.position.y = m.api.heightAt(a.position.x, a.position.z) - 0.02; }
+    // the sea reaches the horizon now
+    shore.extend(REACH); old.far = camera.far;
+    camera.far = REACH; camera.updateProjectionMatrix();
+  }
+  function putBack() {
+    scene.remove(backdrop, away);
+    for (const [o, parent] of moved) parent.add(o);
+    moved.length = 0;
+    for (const [a, y] of stood) a.position.y = y;
+    stood.length = 0;
+    if (!old.far) return;
+    shore.extend(shore.NEAR);
+    camera.far = old.far; camera.updateProjectionMatrix();
+    old.far = 0;
+  }
+
+  // What the cabin, truck, tent and animals are made of, as bare triangles, so
+  // they throw their shadows on the meadow too. What stands indoors is left
+  // out, and whatever moves about.
+  function shadowShapes() {
+    const wasXray = seeThrough, out = [];
+    const skip = new Set([away, ...dogs, ...dogs.map(d => d.userData.ball), ...birds, programmer, ...flames, ...campfireFlames]);
+    const v = [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()], at4 = new THREE.Matrix4(), one4 = new THREE.Matrix4();
+    const indoors = p => Math.abs(p.x) < ROOM.w / 2 - 0.3 && Math.abs(p.z) < ROOM.d / 2 - 0.3 && p.y > 0.02 && p.y < ROOM.h - 0.1;
+    const near = p => Math.abs(p.x) < 20 && p.z > CLIFF_EDGE_Z - 1 && p.z < 22 && p.y > -0.6;
+    if (wasXray) setSeeThrough(false);
+    scene.updateMatrixWorld(true);
+    (function walk(o) {
+      if (!o.visible || skip.has(o)) return;
+      if (o.isMesh && o.castShadow && o.geometry.attributes.position) {
+        // (of boulders there are many, each a simple shape for this)
+        const geo = o.userData.standIn || o.geometry, P = geo.attributes.position, I = geo.index, n = I ? I.count : P.count;
+        for (let c = 0, many = o.isInstancedMesh ? o.count : 1; c < many; c++) {
+          at4.copy(o.matrixWorld);
+          if (o.isInstancedMesh) { o.getMatrixAt(c, one4); at4.multiply(one4); }
+          for (let i = 0; i + 2 < n; i += 3) {
+            for (let k = 0; k < 3; k++) v[k].fromBufferAttribute(P, I ? I.getX(i + k) : i + k).applyMatrix4(at4);
+            if (v.some(near) && !v.every(indoors)) for (const p of v) out.push(p.x, p.y, p.z);
+          }
+        }
+      }
+      for (const c of o.children) walk(c);
+    })(scene);
+    if (wasXray) setSeeThrough(true);
+    return new Float32Array(out);
+  }
+
+  // The world is built: wait for the engine and swap the outdoors over.
+  async function open() {
+    if (!coming) return;
+    const api = await Promise.race([coming, new Promise(r => setTimeout(r, 30000, null))]);
+    if (!api || api.errors.length) {
+      m.why = m.why || (api ? api.errors[0] : 'it took too long to start');
+      coming.then(late => { if (late) late.destroy(); });
+      m.wanted = false;
+      return;
+    }
+    // a world that opens in snowy weather opens with the snow already lying
+    if (weather.target === 'snow' || snowAccum > 0.3) await Promise.race([api.setSnow(weather.target === 'snow' ? 1 : snowAccum), new Promise(r => setTimeout(r, 15000))]);
+    m.api = api;
+    try {
+      putAway();
+      api.setCasters(shadowShapes());
+      backdrop.material.uniforms.uNearFar.value.set(camera.near, REACH, api.DEPTH_MAX);
+      scene.add(backdrop);
+      m.on = true;
+    } catch (err) { console.warn(err); close('could not join the scene'); }
+  }
+  function close(why) {
+    if (!m.api) return;
+    if (why) console.warn('Back to the plain outdoors:', why);
+    const api = m.api;
+    m.api = null; m.on = false; m.why = String(why);
+    putBack();
+    api.destroy();
+  }
+
+  // Another outdoors while the world runs: 'fast', 'balanced', 'high', or 'off'
+  // for the plain one. That one shows while the new one starts.
+  let choosing = false;
+  async function choose(how) {
+    if (choosing) return;
+    choosing = true;
+    adaptiveRes.lastChange = Infinity;       // (starting takes a moment, which says nothing about how fast it draws)
+    try {
+      close('');
+      asked = how; coming = null; sky = '';
+      m.wanted = able(); m.why = cannot;
+      detail = Math.min(renderer.getPixelRatio(), 1.25); finest = FINEST;
+      canvas = picture.image = document.createElement('canvas');
+      begin();
+      await open();
+      applyTime(timeOfDay);
+    } finally {
+      choosing = false;
+      adaptiveRes.samples.length = 0;
+      adaptiveRes.lastChange = performance.now() + 2500;
+    }
+  }
+
+  // ---- every frame ----
+  // the meadow's hour for this world's time of day (0.18 dawn, 0.55 sunset)
+  const HOURS = [[0, 1.5], [0.1, 4], [0.18, 6], [0.365, 12], [0.55, 18], [0.62, 19.3], [1, 25.5]];
+  const hour = t => {
+    let i = 0;
+    while (i < HOURS.length - 2 && t > HOURS[i + 1][0]) i++;
+    const [t0, h0] = HOURS[i], [t1, h1] = HOURS[i + 1];
+    return h0 + (h1 - h0) * (t - t0) / (t1 - t0);
+  };
+  const SKIES = { clear: 'heaped', overcast: 'overcast', rain: 'rain', storm: 'storm', snow: 'overcast' };
+  const screen = new THREE.Vector2(), lightDir = new THREE.Vector3(0, 1, 0);
+  let sky = '';
+  function frame(ms) {
+    if (!m.on) return;
+    const api = m.api;
+    if (sky !== SKIES[weather.target]) { api.setWeather(SKIES[weather.target], !sky); sky = SKIES[weather.target]; }
+    renderer.getDrawingBufferSize(screen);
+    const k = Math.min(1, detail / renderer.getPixelRatio());
+    const W = Math.max(64, Math.round(screen.x * k)), H = Math.max(64, Math.round(screen.y * k));
+    // orbiting far out, stay above the hills
+    if (FP.state === 'orbit' && (camera.position.z > CLIFF_EDGE_Z || Math.abs(camera.position.x) > 600)) camera.position.y = Math.max(camera.position.y, api.heightAt(camera.position.x, camera.position.z) + 1.5);
+    camera.updateMatrixWorld();
+    const afoot = FP.state === 'active' && !FP.inBoat, eye = camera.position;
+    const outside = afoot && !inCabin(eye.x, eye.z, -0.4) && eye.z > CLIFF_EDGE_Z;
+    api.casters.grow = cabinBuild.progress;
+    api.setLights(lamps());
+    api.frame(Math.min(ms, 100) / 1000, {
+      W, H, m: camera.matrixWorld.elements, tan: Math.tan(camera.fov * Math.PI / 360), aspect: camera.aspect,
+      focus: afoot ? [eye.x, eye.y - 1, eye.z] : [controls.target.x, controls.target.y, controls.target.z],
+      walker: outside ? [eye.x, eye.z] : null, hour: hour(timeOfDay), snowing: weather.target === 'snow' ? 0.65 : 0,
+    });
+    picture.needsUpdate = true;
+    const u = backdrop.material.uniforms;
+    u.uSize.value.set(W, H); u.uScreen.value.copy(screen);
+  }
+  // the sky at this time of day, at the horizon over the sea and overhead (for
+  // the sea and the far cliffs); the cabin's sun stands where the meadow's does
+  function colorSky(horizon, zenith) {
+    m.api.at(hour(timeOfDay));
+    horizon.fromArray(m.api.skyShown(0, 0.03, -1)); zenith.fromArray(m.api.skyShown(0, 1, -0.6));
+    const light = m.api.light(), day = 1 - light.night;
+    sunLight.position.copy(sunLight.target.position).addScaledVector(lightDir.fromArray(light.dir), 15);
+    // and shines as brightly, in the same color (by night, this world's own moonlight)
+    sunLight.color.copy(MOONLIGHT).lerp(shade.fromArray(light.col), day);
+    sunLight.userData.baseIntensity = 0.17 + (light.k * light.open * 1.18 - 0.17) * day;
+    const most = Math.max(...light.amb);
+    ambient.color.copy(NIGHT_AIR).lerp(shade.fromArray(light.amb).multiplyScalar(1 / most).lerp(AMBIENT_WARM, 0.35), day);
+    ambient.userData.baseIntensity = 0.13 + (Math.min(1, most * light.open) * 0.48 - 0.13) * day;
+    return light;
+  }
+  const MOONLIGHT = new THREE.Color(0x6b8fc2), NIGHT_AIR = new THREE.Color(0.39, 0.39, 0.44), shade = new THREE.Color();
+
+  // the lamps, the campfire and the flashlight shine on the meadow as well,
+  // and after dark the windows throw a little of the room's light outside
+  const lampAt = new THREE.Vector3(), lampDir = new THREE.Vector3();
+  const WINDOWS = [[-3, 1.3, 8.4], [5.6, 1.3, 8.4], [8.4, 1.3, 0.5]];
+  function lamps() {
+    const list = [];
+    for (const [l, gain] of [[campfireGlowLight, 1.6], [porchPointLight, 1.2], ...exteriorLamps.map(l => [l, 1])]) {
+      if (!l || !l.visible || cabinBuild.hides(l)) continue;
+      l.getWorldPosition(lampAt);
+      if (lampAt.y < -1) continue;            // down at the dock there is no meadow
+      const k = l.intensity * gain;
+      list.push({ p: lampAt.toArray(), reach: l.distance, c: [l.color.r * k, l.color.g * k, l.color.b * k], fade: l.decay });
+    }
+    const w = cabinBuild.active ? 0 : interiorWarm.intensity * 1.3, c = interiorWarm.color;
+    for (const p of WINDOWS) list.push({ p, reach: 6.5, c: [c.r * w, c.g * w, c.b * w], fade: 2 });
+    if (fpFlashlight.intensity > 0) {
+      lampDir.subVectors(fpFlashlight.target.position, fpFlashlight.position).normalize();
+      const k = fpFlashlight.intensity, f = fpFlashlight.color;
+      list.push({ p: fpFlashlight.position.toArray(), reach: fpFlashlight.distance, c: [f.r * k, f.g * k, f.b * k], fade: 1.1, dir: lampDir.toArray(), cone: Math.cos(fpFlashlight.angle) });
+    }
+    return list;
+  }
+
+  // ---- on foot: the whole hillside, down to the lake and a little way in ----
+  const DEEPEST = 1.05, FAR_OUT = 700;
+  function roam(x, z, fromX, fromZ) {
+    const ok = (a, b) => Math.hypot(a, b) < FAR_OUT && m.api.heightAt(a, b) > m.api.lakeLevel - DEEPEST;
+    if (Math.hypot(x, z) > 20) [x, z] = m.api.avoidTrunks(x, z);
+    if (!ok(x, z)) { if (ok(x, fromZ)) z = fromZ; else if (ok(fromX, z)) x = fromX; else { x = fromX; z = fromZ; } }
+    return { x, z, y: m.api.standAt(x, z) };
+  }
+  // how fast one gets along there: 1, or less in deep snow
+  function tread(x, z) {
+    return !m.on || inCabin(x, z, 0) || z < CLIFF_EDGE_Z ? 1 : m.api.paceAt(x, z);
+  }
+
+  // ---- keeping up: called with how long frames take (ms). The meadow is the
+  // heavy part, so its picture gets coarser before the cabin's does, and if
+  // that isn't enough the plain outdoors comes back. True if it did something.
+  const FINEST = 1.75;           // picture pixels per screen point at the most, and at the start:
+  let detail = Math.min(renderer.getPixelRatio(), 1.25), finest = FINEST;
+  // Far too slow for it: after three seconds to warm up, two stretches of five
+  // seconds running at fewer than some 11 pictures a second, and the plain
+  // outdoors is back, without pace() trying coarser pictures first. (By the
+  // average, because slow graphics often deliver them in pairs, a long wait and
+  // then a short one. A single long wait counts for little: that's a tab
+  // coming back, or a shader being made.)
+  let from = 0, spent = 0, drawn = 0, bad = 0;
+  function struggling(ms) {
+    const now = performance.now();
+    if (!m.on || now < adaptiveRes.lastChange) { from = spent = drawn = bad = 0; return false; }
+    if (!from) from = now;
+    if (now - from < 3000) return false;
+    spent += Math.min(ms, 500); drawn++;
+    if (spent < 5000) return false;
+    bad = spent / drawn > 90 ? bad + 1 : 0;
+    spent = drawn = 0;
+    if (bad < 2) return false;
+    close('this device draws it too slowly');
+    return true;
+  }
+  function pace(ms) {
+    if (!m.on) return false;
+    const most = Math.min(finest, renderer.getPixelRatio());
+    if (ms > 24) {
+      if (detail > 0.6) { finest = Math.max(0.6, detail - 0.1); detail = Math.max(0.6, detail - (ms > 40 ? 0.4 : 0.2)); return true; }
+      if (ms > 45) { close('this device draws it too slowly'); return true; }
+      return false;
+    }
+    if (ms < 17.5 && detail < most) { detail = Math.min(most, detail + 0.15); return true; }
+    return false;
+  }
+
+  begin();
+  return m;
+})();
+</script>
+<script type="text/x-world-part" data-label="Marking out the yard" data-weight="1">
+// ==========================================================
+// SNOW CAP — the snow on the roofs, the truck, the tent and the boulders
+// ==========================================================
+// One snow for all of them. snowCap.blanket(...) heaps it over a flat piece,
+// rounded at the edges; in snowCap.material it rises from its bed as snow
+// falls and sinks back, in patches, as it melts. snowCap.dust(material)
+// whitens whatever faces up of anything else. With the MEADOW in place it's
+// lit by the valley's own light and shown the way the valley is, so the roof
+// matches the ground; without it, this scene's lights do.
+// ==========================================================
+const snowCap = (() => {
+  // Ripples, lumps and grain, worked out once on a tile 2.56 m wide.
+  // r, g: how the snow slopes along x and z; b: which places thaw last
+  const TILE = 2.56;
+  const relief = (() => {
+    const N = 256, H = new Float32Array(N * N), B = new Float32Array(N * N), rnd = mulberry32(77);
+    const ease = t => t * t * (3 - 2 * t);
+    // nx by nz lumps across the tile, meeting themselves at its edges
+    const lumps = (out, nx, nz, high) => {
+      const g = Float32Array.from({ length: nx * nz }, rnd);
+      for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
+        const x = i / N * nx, z = j / N * nz, x0 = x | 0, z0 = z | 0, x1 = (x0 + 1) % nx, z1 = (z0 + 1) % nz;
+        const fx = ease(x - x0), a = g[z0 * nx + x0], c = g[z1 * nx + x0];
+        const near = a + (g[z0 * nx + x1] - a) * fx, far = c + (g[z1 * nx + x1] - c) * fx;
+        out[j * N + i] += high * (near + (far - near) * ease(z - z0));
+      }
+    };
+    lumps(H, 4, 9, 0.030); lumps(H, 11, 21, 0.012); lumps(H, 37, 43, 0.0035); lumps(H, 120, 120, 0.0012);   // meters
+    lumps(B, 3, 3, 0.5); lumps(B, 7, 8, 0.3); lumps(B, 19, 17, 0.2);
+    const data = new Uint8Array(N * N * 4), at = (i, j) => H[((j + N) % N) * N + (i + N) % N];
+    const byte = v => Math.max(0, Math.min(255, Math.round(v * 255))), k = N / TILE / 2 / 1.6;
+    for (let j = 0, o = 0; j < N; j++) for (let i = 0; i < N; i++, o += 4) {
+      data[o] = byte(0.5 + (at(i + 1, j) - at(i - 1, j)) * k);
+      data[o + 1] = byte(0.5 + (at(i, j + 1) - at(i, j - 1)) * k);
+      data[o + 2] = byte(B[j * N + i]);
+      data[o + 3] = 255;
+    }
+    const tex = new THREE.DataTexture(data, N, N, THREE.RGBAFormat);
+    tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+    tex.magFilter = THREE.LinearFilter; tex.minFilter = THREE.LinearMipmapLinearFilter;
+    tex.generateMipmaps = true; tex.anisotropy = MAX_ANISO; tex.needsUpdate = true;
+    return tex;
+  })();
+
+  const uniforms = {
+    uSnowRelief: { value: relief },
+    uLies: { value: 0 },          // how much of it lies, 0..1
+    uValley: { value: 0 },        // 1: lit and shown as the valley's snow is, by
+    uSnowSun: { value: new THREE.Vector3() }, uSnowSky: { value: new THREE.Vector3() }, uToSun: { value: new THREE.Vector3(0, 1, 0) },
+    uSnowShown: { value: 1 }, uSnowWet: { value: 0 },
+  };
+  const PARS = `
+    uniform sampler2D uSnowRelief;
+    uniform float uLies, uValley, uSnowShown, uSnowWet;
+    uniform vec3 uSnowSun, uSnowSky, uToSun;
+    varying vec3 vSnowAt, vSnowN;
+    // the valley's exposure and film curve, as a color of this scene
+    vec3 valleyShown(vec3 c) {
+      c *= uSnowShown;
+      float low = min(c.r, min(c.g, c.b));
+      c -= low < 0.08 ? low - 6.25 * low * low : 0.04;
+      float peak = max(c.r, max(c.g, c.b));
+      if (peak >= 0.76) {
+        float held = 1.0 - 0.0576 / (peak - 0.52);
+        c = mix(c * held / peak, vec3(held), 1.0 - 1.0 / (0.15 * (peak - held) + 1.0));
+      }
+      c = pow(max(c, vec3(0.0)), vec3(1.0 / 2.2));
+      c = mix(c, c * c * (3.0 - 2.0 * c), 0.42);
+      c = clamp(mix(vec3(dot(c, vec3(0.2126, 0.7152, 0.0722))), c, 1.1), 0.0, 1.0);
+      return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));
+    }
+    #if __VERSION__ >= 300
+    // a crystal lies in each small cell of space, facing its own way; it
+    // flashes when it throws the sun at the eye
+    uint snowHash(uint v) {
+      uint s = v * 747796405u + 2891336453u, w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+      return (w >> 22u) ^ w;
+    }
+    float snowGlint(vec3 p, vec3 n, vec3 h, float cell) {
+      ivec3 i = ivec3(floor(p / cell));
+      uint a = snowHash((uint(i.x) * 73856093u) ^ snowHash((uint(i.y) * 19349663u) ^ snowHash(uint(i.z) * 83492791u)));
+      uint b = snowHash(a), c = snowHash(b);
+      vec3 f = normalize(n * 0.75 + (vec3(uvec3(a, b, c) >> 8u) / 16777216.0 - 0.5) * 1.6);
+      return pow(clamp(dot(f, h), 0.0, 1.0), 1100.0);
+    }
+    #endif
+  `;
+  // the lamps, the campfire and the flashlight on it, fading as they do on the valley's snow (meadow.js: snowLamp)
+  const LAMPS = `
+    vec3 snowLamps(vec3 n) {
+      vec3 s = vec3(0.0), facing = normalize((viewMatrix * vec4(n, 0.0)).xyz), at = (viewMatrix * vec4(vSnowAt, 1.0)).xyz;
+      #if NUM_POINT_LIGHTS > 0
+        for (int i = 0; i < NUM_POINT_LIGHTS; i++) {
+          vec3 v = pointLights[i].position - at; float d = length(v), k = clamp(1.0 - d / pointLights[i].distance, 0.0, 1.0);
+          s += pointLights[i].color * k * k * mix(max(dot(facing, v / d), 0.0), 1.0, 0.35) / (1.0 + d * d / 7.0);
+        }
+      #endif
+      #if NUM_SPOT_LIGHTS > 0
+        for (int i = 0; i < NUM_SPOT_LIGHTS; i++) {
+          vec3 v = spotLights[i].position - at; float d = length(v), k = clamp(1.0 - d / spotLights[i].distance, 0.0, 1.0);
+          s += spotLights[i].color * k * smoothstep(spotLights[i].coneCos, spotLights[i].penumbraCos, dot(v / d, spotLights[i].direction)) * mix(max(dot(facing, v / d), 0.0), 1.0, 0.35) / (1.0 + d * d / 7.0);
+        }
+      #endif
+      return mix(vec3(dot(s, vec3(0.2126, 0.7152, 0.0722))), s, 0.80);
+    }
+  `;
+  // `heaped`: a blanket, all of it snow; otherwise only what faces up is
+  function inject(shader, heaped, where = '1.0') {
+    Object.assign(shader.uniforms, uniforms);
+    shader.vertexShader = 'varying vec3 vSnowAt, vSnowN;\n' + (heaped ? 'attribute vec3 aLift;\nuniform float uLies;\n' : '') + shader.vertexShader
+      .replace('#include <defaultnormal_vertex>', '#include <defaultnormal_vertex>\n  vSnowN = inverseTransformDirection(normalize(transformedNormal), viewMatrix);')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>' + (heaped ? '\n  transformed -= aLift * (1.0 - uLies);' : ''))
+      .replace('#include <project_vertex>', `#include <project_vertex>
+        #ifdef USE_INSTANCING
+          vSnowAt = (modelMatrix * instanceMatrix * vec4(transformed, 1.0)).xyz;
+        #else
+          vSnowAt = (modelMatrix * vec4(transformed, 1.0)).xyz;
+        #endif`);
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', '#include <common>\n' + PARS)
+      .replace('#include <color_fragment>', `#include <color_fragment>
+        vec3 snowFine = texture2D(uSnowRelief, vSnowAt.xz / ${TILE.toFixed(2)}).rgb;
+        float snowLate = 0.55 * mix(texture2D(uSnowRelief, vSnowAt.xz / 9.7 + 0.31).b, snowFine.b, 0.35);
+        vec3 snowN = normalize(vSnowN);
+        ${heaped ? 'if (uLies < snowLate) discard;\n        float snowK = 1.0;'
+                 : 'float snowK = smoothstep(0.50, 0.70, snowN.y + (snowFine.b - 0.5) * 0.35) * smoothstep(snowLate, snowLate + 0.12, uLies) * ' + where + ';'}
+        snowN = normalize(snowN - vec3(snowFine.r - 0.5, 0.0, snowFine.g - 0.5) * 1.6 * max(snowN.y, 0.0));
+        diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.80, 0.83, 0.88), snowK);`)
+      .replace('#include <lights_pars_begin>', '#include <lights_pars_begin>\n' + LAMPS)
+      .replace('#include <tonemapping_fragment>', `#include <tonemapping_fragment>
+        {
+          vec3 toEye = normalize(cameraPosition - vSnowAt), glare = vec3(0.0);
+          float sunned = 1.0, spark = 0.0;
+          #if defined( USE_SHADOWMAP ) && NUM_DIR_LIGHT_SHADOWS > 0
+            if (receiveShadow) sunned = getShadow(directionalShadowMap[0], directionalLightShadows[0].shadowMapSize, directionalLightShadows[0].shadowBias, directionalLightShadows[0].shadowRadius, vDirectionalShadowCoord[0]);
+          #endif
+          #if __VERSION__ >= 300
+            if (snowK > 0.5) {
+              vec3 h = normalize(uToSun + toEye);
+              float size = log2(max(length(fwidth(vSnowAt)) * 1.06, 0.0009) / 0.0009), k0 = floor(size), cell = 0.0009 * exp2(k0);
+              spark = mix(snowGlint(vSnowAt, snowN, h, cell), snowGlint(vSnowAt, snowN, h, cell * 2.0), size - k0) * sunned / (1.0 + length(cameraPosition - vSnowAt) * 0.012);
+            }
+          #endif
+          if (uValley > 0.5) {
+            // the light on the valley's snow (meadow.js: snowLit), then its film curve
+            vec3 lit = vec3(0.93, 0.945, 0.96) * (uSnowSun * pow(vec3(sunned), vec3(1.32, 1.08, 1.0)) * clamp((dot(snowN, uToSun) + 0.28) / 1.28, 0.0, 1.0)
+              + uSnowSky * (0.5 + 0.5 * snowN.y) + snowLamps(snowN)) * (1.0 - 0.35 * uSnowWet) + uSnowSun * spark * 26.0;
+            vec3 snowShown = valleyShown(lit);
+            gl_FragColor.rgb = mix(gl_FragColor.rgb, snowShown, snowK);
+          } else {
+            #if NUM_DIR_LIGHTS > 0
+              gl_FragColor.rgb += directionalLights[0].color * spark * 1.5;
+            #endif
+          }
+        }`);
+    if (!heaped) return;
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <normal_fragment_maps>', '#include <normal_fragment_maps>\n  normal = normalize((viewMatrix * vec4(snowN, 0.0)).xyz);');
+  }
+
+  const material = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.9, metalness: 0, visible: false });
+  material.onBeforeCompile = shader => inject(shader, true);
+  material.customProgramCacheKey = () => 'snow cap';
+  material.defaultAttributeValues = { aLift: [0, 0, 0] };      // (what has none, like the tent's, just lies)
+
+  // (where: 0..1, a bit of GLSL saying where snow can lie at all)
+  function dust(mat, where) {
+    const before = mat.onBeforeCompile, key = mat.customProgramCacheKey();
+    mat.onBeforeCompile = function (shader, r) { before.call(this, shader, r); inject(shader, false, where); };
+    mat.customProgramCacheKey = () => 'snow dust|' + key;
+    return mat;
+  }
+
+  // Snow heaped over a flat piece w (x) by d (z) that lies at y = 0, up to
+  // `deep` m deep. It hangs over the edges by `over` and is rounded there,
+  // except at the -x edge if `pitch` is given: that is where the slope
+  // starts, at a ridge (rounded over within `crest` m of it) or a wall. On a
+  // slope (dropping `pitch` m per m along x) snow heaps straight up.
+  // bare(x, z) → 0..1 thins it; `bend` is the most its edges are rounded.
+  function blanket(w, d, deep, { over = 0.03, step = 0.3, pitch = null, crest = 0, bare = null, seed = 5, bend = 1 } = {}) {
+    const noise = makeNoise2D(seed), sloped = pitch !== null, p = pitch || 0;
+    const cos = 1 / Math.hypot(1, p), up = [-p * cos, cos];
+    const round = Math.min(deep * 0.9, Math.min(w, d) * 0.3, bend);
+    // where to cut it, from a to b: closely where an end is rounded
+    const cuts = (a, b, atA, atB) => {
+      const arc = [0, 1, 2, 3, 4, 5].map(i => round * (1 - Math.cos(i / 5 * Math.PI / 2)));
+      const lo = atA ? arc.map(e => a + e) : [a], hi = atB ? arc.map(e => b - e).reverse() : [b];
+      const from = lo[lo.length - 1], to = hi[0], n = Math.max(1, Math.ceil((to - from) / step));
+      const mid = Array.from({ length: n - 1 }, (_, i) => from + (to - from) * (i + 1) / n);
+      // (and once more a little way back in under each hanging edge)
+      return [...(atA ? [a + over * 1.5] : []), ...lo, ...mid, ...hi, ...(atB ? [b - over * 1.5] : [])];
+    };
+    const x0 = sloped ? 0 : -w / 2 - over, x1 = sloped ? w + over : w / 2 + over, z1 = d / 2 + over;
+    let xs = cuts(x0, x1, !sloped, true);
+    const zs = cuts(-z1, z1, true, true), nx = xs.length, nz = zs.length;
+    const pos = [], lift = [], idx = [];
+    for (let i = 0; i < nx; i++) for (let j = 0; j < nz; j++) {
+      const x = xs[i], z = zs[j], under = (i === 0 && !sloped) || i === nx - 1 || j === 0 || j === nz - 1;
+      const qx = Math.max(0, 1 - (x1 - x) / round, sloped ? 0 : 1 - (x - x0) / round), qz = Math.max(0, 1 - (z1 - Math.abs(z)) / round);
+      const far = x * cos;                // how far out from the ridge
+      let h = deep * (1 + 0.14 * noise(x * 0.45, z * 0.45) + 0.07 * noise(x * 1.7 + 9, z * 1.7)) - p * (Math.hypot(far, crest) - far);
+      h *= Math.sqrt(Math.max(0, 1 - qx * qx - qz * qz));
+      if (bare) h *= bare(x, z);
+      if (under) h = -0.015;
+      lift.push(up[0] * h, up[1] * h, 0);
+      pos.push(x + up[0] * h, up[1] * h, z);
+      if (i && j) { const a = (i - 1) * nz + j - 1, b = a + 1, c = i * nz + j - 1, e = c + 1; idx.push(a, b, e, a, e, c); }
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    geo.setAttribute('aLift', new THREE.Float32BufferAttribute(lift, 3));
+    geo.setIndex(idx);
+    geo.computeVertexNormals();
+    return geo;
+  }
+  // several of them, each already where it belongs, as one
+  function join(geos) {
+    const out = new THREE.BufferGeometry(), idx = [];
+    let n = 0;
+    for (const g of geos) { for (const i of g.index.array) idx.push(i + n); n += g.attributes.position.count; }
+    for (const name of ['position', 'normal', 'aLift']) out.setAttribute(name, new THREE.Float32BufferAttribute([].concat(...geos.map(g => Array.from(g.attributes[name].array))), 3));
+    out.setIndex(idx);
+    return out;
+  }
+  // moves a blanket into place, its lift turned along with it
+  function place(geo, matrix) {
+    geo.attributes.aLift.applyMatrix4(new THREE.Matrix4().extractRotation(matrix));
+    return geo.applyMatrix4(matrix);
+  }
+  function mesh(geo) {
+    const m = new THREE.Mesh(geo, material);
+    m.receiveShadow = true;
+    snowCaps.push(m);
+    return m;
+  }
+
+  // every frame: how much of it lies, 0..1
+  function lie(k) {
+    uniforms.uLies.value = k;
+    material.visible = k > 0.004;
+    uniforms.uValley.value = meadow.on ? 1 : 0;
+    if (!meadow.on || !material.visible) return;
+    const light = meadow.api.snowLight();
+    uniforms.uSnowSun.value.fromArray(light.sun); uniforms.uSnowSky.value.fromArray(light.sky);
+    uniforms.uToSun.value.fromArray(meadow.api.light().dir);
+    uniforms.uSnowShown.value = light.shown; uniforms.uSnowWet.value = light.wet;
+  }
+  return { material, dust, blanket, join, place, mesh, lie, uniforms };
+})();
+</script>
 <script type="text/x-world-part" data-label="Building the cabin" data-weight="27">
 // ==========================================================
 // ROOM
@@ -2869,11 +3495,6 @@ const courseTex = (() => {
   return tex;
 })();
 const shingleMat = new THREE.MeshStandardMaterial({ map: courseTex, vertexColors: true, roughness: 0.8 });
-// snow layers on the porch roof and door canopy (faded in with snowCaps)
-const cabinSnowMat = new THREE.MeshLambertMaterial({
-  color: 0xfdfdff, transparent: true, opacity: 0, depthWrite: false,
-  polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1
-});
 // fieldstone, flowers and painted bits: plain vertex colours
 const cabinStoneMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.93 });
 
@@ -2982,20 +3603,6 @@ const roofParts = [];   // lifted off in X-ray view from above (see updateSeeThr
     polygonOffset: true, polygonOffsetFactor: -1.0, polygonOffsetUnits: -1.0
   });
 
-  // helper: add a snow overlay matching a roof panel's transform.
-  // - BackSide (NOT DoubleSide): the geometry's front normal ends up
-  //   pointing down/outward after the roof's ZXY rotations, so the
-  //   upward-visible surface is the BACK side. BackSide renders only
-  //   from above and stays invisible from inside the cabin (so X-ray
-  //   doesn't show snow on the interior ceiling).
-  // - polygonOffsetFactor -2 (vs roofMat's -1): pulls the snow visibly
-  //   forward of the shingle texture so they don't z-fight (which was
-  //   producing the flicker when X-ray was off).
-  const roofSnowMat = new THREE.MeshLambertMaterial({
-    color: 0xfdfdff, transparent: true, opacity: 0, depthWrite: false,
-    side: THREE.BackSide,
-    polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2
-  });
   // ---- shingle courses, fascia, rakes and ridge cap ----
   // The panels above are the roof's underside; on top of each sits a run of
   // stepped shingle courses (one strip per course; the tiles, their shades
@@ -3037,6 +3644,15 @@ const roofParts = [];   // lifted off in X-ray view from above (see updateSeeThr
       _b.makeBasis(_d, _n, _zz).setPosition(_c);
       trim.addMatrix(rake, FASCIA, _b);
     }
+    // snow over the shingles, heaped over the ridge, melted back round the warm chimney
+    const cos = 1 / Math.hypot(1, pitchSlope), flueX = ROOM.w / 2 - 0.335, flueZ = 3;     // (FIRE_X, FIRE_Z)
+    _b.makeBasis(_d, _n, _zz).setPosition(0, PEAK_Y + 0.05, 0);
+    const snow = snowCap.mesh(snowCap.place(snowCap.blanket(roofRun, roofLen, 0.4, {
+      over: 0.13, bend: 0.22, step: 0.27, pitch: pitchSlope, crest: 0.28, seed: s < 0 ? 5 : 8,
+      bare: s < 0 ? null : (x, z) => THREE.MathUtils.smoothstep(Math.max(Math.abs(x * cos - flueX), Math.abs(z - flueZ)) - 0.42, -0.05, 0.45),
+    }), _b));
+    root.add(snow);
+    trackLike(snow, ref);
     if (s < 0) {
       // ridge cap (rides with the left side)
       const cap = rbox(0.4, 0.13, roofLen + 0.08, 0.06, 2);
@@ -3067,16 +3683,6 @@ const roofParts = [];   // lifted off in X-ray view from above (see updateSeeThr
     trackWall(left);
     root.add(left);
     const ref = wallData[wallData.length - 1];
-    // matching snow layer — also tracked by X-ray so it hides together
-    // with its underlying roof panel (otherwise snow stays floating
-    // when the roof is removed for the cutaway interior view)
-    const snow = new THREE.Mesh(left.geometry, roofSnowMat);
-    // lifted to lie over the shingle courses
-    snow.position.copy(left.position).addScaledVector(new THREE.Vector3(-1 * pitchSlope, 1, 0).normalize(), 0.14);
-    snow.rotation.copy(left.rotation);
-    trackWall(snow);
-    root.add(snow);
-    snowCaps.push(snow);
     dressRoofSide(-1, ref);
   }
   // RIGHT roof panel — slope from the +X eave (+ROOM.w / 2, ROOM.h) up to the ridge
@@ -3092,13 +3698,6 @@ const roofParts = [];   // lifted off in X-ray view from above (see updateSeeThr
     trackWall(right);
     root.add(right);
     const ref = wallData[wallData.length - 1];
-    const snow = new THREE.Mesh(right.geometry, roofSnowMat);
-    // lifted to lie over the shingle courses
-    snow.position.copy(right.position).addScaledVector(new THREE.Vector3(1 * pitchSlope, 1, 0).normalize(), 0.14);
-    snow.rotation.copy(right.rotation);
-    trackWall(snow);
-    root.add(snow);
-    snowCaps.push(snow);
     dressRoofSide(1, ref);
   }
 
@@ -3304,7 +3903,7 @@ const pickTone = list => list[(Math.random() * list.length) | 0];
     const cx = CABIN_DOOR.at, z0 = HD + LOG_FACE - 0.02, depthC = 0.85;
     const half = 0.85, drop = 0.36, yRidge = CABIN_DOOR.y1 + 0.85;
     const run = Math.hypot(half, drop);
-    const shingles = cabinKit(BUILD_STRUCTURE), snowKit = cabinKit(BUILD_STRUCTURE);
+    const shingles = cabinKit(BUILD_STRUCTURE), snows = [];
     const m = new THREE.Matrix4(), c = new THREE.Vector3();
     const d = new THREE.Vector3(), n = new THREE.Vector3(), zz = new THREE.Vector3();
     const x2 = new THREE.Vector3(), y2 = new THREE.Vector3();
@@ -3330,18 +3929,16 @@ const pickTone = list => list[(Math.random() * list.length) | 0];
       // bracket from the logs up under the eave
       W.front.logs.add(grainUV(rbox(0.07, 0.7, 0.07, 0.02, 1), 'y'), TRIM, cx + sx * (half - 0.25), CABIN_DOOR.y1 + 0.26, z0 + 0.3, Math.PI / 4);
       // snow over the shingles
-      c.set(cx, yRidge, z0 + depthC / 2).addScaledVector(d, run / 2).addScaledVector(n, 0.13);
-      m.makeBasis(d, n, zz).setPosition(c);
-      snowKit.addMatrix(rbox(run, 0.05, depthC + 0.1, 0.02, 1), 0xffffff, m);
+      m.makeBasis(d, n, zz).setPosition(cx, yRidge + 0.04, z0 + depthC / 2);
+      snows.push(snowCap.place(snowCap.blanket(run, depthC + 0.08, 0.21, { step: 0.16, pitch: drop / half, crest: 0.1, seed: 11 + sx }), m));
     }
     shingles.add(rbox(0.16, 0.07, depthC + 0.1, 0.03, 1), 0xb4c4b0, cx, yRidge + 0.07, z0 + depthC / 2);   // ridge cap
     const mesh = shingles.build(shingleMat);
     root.add(mesh);
     trackLike(mesh, W.front.ref);
-    const snow = snowKit.build(cabinSnowMat, { cast: false, receive: false });
+    const snow = snowCap.mesh(snowCap.join(snows));
     root.add(snow);
     trackLike(snow, W.front.ref);
-    snowCaps.push(snow);
   }
 
   // ---- inside trim: baseboard and ceiling trim along each wall (pushed off
@@ -3646,14 +4243,10 @@ const partitionFull = [], partitionCut = [];   // swapped by updateSeeThrough()
       trackLike(m, backRef);
     }
     // snow over the shingles
-    const snowKit = cabinKit(BUILD_STRUCTURE);
-    c.set(0, yWall, zWall).addScaledVector(d, run / 2).addScaledVector(n, 0.16);
-    m.makeBasis(d, n, zAxis).setPosition(c);
-    snowKit.addMatrix(rbox(run + 0.02, 0.06, width + 0.02, 0.03, 1), 0xffffff, m);
-    const snow = snowKit.build(cabinSnowMat, { cast: false, receive: false });
+    m.makeBasis(d, n, zAxis).setPosition(0, yWall + 0.06, zWall);
+    const snow = snowCap.mesh(snowCap.place(snowCap.blanket(run, width, 0.28, { over: 0.04, step: 0.25, pitch: -d.y / Math.hypot(d.x, d.z), seed: 14 }), m));
     root.add(snow);
     trackLike(snow, backRef);
-    snowCaps.push(snow);
   }
 
   // PORCH BENCH — rounded slats on sturdy legs, back against the logs
@@ -3802,7 +4395,7 @@ const fieldMat = (() => {
 // mossy variants, a little green on top. All of them share one material, so
 // the static batching folds each group of rocks into a single mesh.
 // ==========================================================
-const boulderMat = new THREE.MeshLambertMaterial({ vertexColors: true });
+const boulderMat = snowCap.dust(new THREE.MeshLambertMaterial({ vertexColors: true }));
 const BOULDERS = (() => {
   const lin = hex => new THREE.Color(hex).convertSRGBToLinear();
   const ROCK = lin(0x8d8a83), ROCK2 = lin(0x75726b), DARK = lin(0x4d4a45), MOSS = lin(0x63773d);
@@ -3839,14 +4432,6 @@ const BOULDERS = (() => {
     bare: [4, 5, 6, 7].map(k => make(k, false)),
   };
 })();
-// a boulder mesh of radius ~`size` from the mossy (yard) or bare (shore) set
-function makeBoulder(size, mossy) {
-  const set = mossy ? BOULDERS.mossy : BOULDERS.bare;
-  const m = new THREE.Mesh(set[Math.floor(Math.random() * set.length)], boulderMat);
-  m.scale.setScalar(size);
-  return m;
-}
-
 // ==========================================================
 // CLIFF / SHORE LAYOUT — cabin sits on a plateau that drops to the beach
 // ==========================================================
@@ -3858,7 +4443,7 @@ const BEACH_FAR_Z = CLIFF_EDGE_Z - 11;   // water line — narrower, more believ
 // keep scattered rocks OFF the cliff staircase + dock (they may spawn beside them)
 function nearStairs(x, z) {
   if (x > -13.4 && x < -1.0 && z > -36 && z < -28.2) return true;   // staircase + top deck
-  if (x > -7.2 && x < -3.8 && z > -46.5 && z < -39) return true;  // boat dock
+  if (x > -7.2 && x < -3.8 && z > -51 && z < -37) return true;  // boat dock
   return false;
 }
 
@@ -3984,312 +4569,6 @@ function terrainHeight(wx, wz) {
   return h * hillH * f - 0.05; // -0.05 matches the field's posY
 }
 
-// CLIFF FACE — gray rocky wall, broken up with offset chunks for dynamism
-const cliffMat = (() => {
-  const c = document.createElement('canvas'); c.width = c.height = 256;
-  const ctx = c.getContext('2d');
-  // base mid-gray stone
-  ctx.fillStyle = '#7a7872'; ctx.fillRect(0, 0, 256, 256);
-  // strata bands (horizontal layered rock — vary lightness only)
-  for (let i = 0; i < 14; i++) {
-    const y = i * 19 + Math.random() * 6;
-    const v = Math.floor(Math.random() * 38 - 19);
-    const base = 122 + v;
-    ctx.fillStyle = `rgb(${base},${base - 2},${base - 6})`;
-    ctx.fillRect(0, y, 256, 12 + Math.random() * 6);
-  }
-  // crack streaks (dark)
-  for (let i = 0; i < 260; i++) {
-    ctx.fillStyle = `rgba(28,28,30,${0.2 + Math.random() * 0.45})`;
-    ctx.fillRect(Math.random() * 256, Math.random() * 256, 2 + Math.random() * 12, 1);
-  }
-  // bright mineral speckle (lighter highlights)
-  for (let i = 0; i < 180; i++) {
-    ctx.fillStyle = `rgba(220,220,225,${0.10 + Math.random() * 0.18})`;
-    ctx.fillRect(Math.random() * 256, Math.random() * 256, 1.5, 1.5);
-  }
-  // moss / grass speckle along the top edge
-  for (let i = 0; i < 90; i++) {
-    ctx.fillStyle = `rgba(70,110,60,${0.3 + Math.random() * 0.4})`;
-    ctx.fillRect(Math.random() * 256, Math.random() * 22, 2, 2);
-  }
-  const tex = new THREE.CanvasTexture(c);
-  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
-  tex.repeat.set(10, 1);
-  tex.encoding = THREE.sRGBEncoding;
-  return new THREE.MeshStandardMaterial({
-    map: tex, roughness: 0.98, flatShading: true
-  });
-})();
-{
-  // base wall spans the FULL widened ground (x = ±600) so the cliff face
-  // tracks the new field width
-  const base = new THREE.Mesh(
-    new THREE.BoxGeometry(1200, CLIFF_HEIGHT, 1.2), cliffMat);
-  base.position.set(0, -CLIFF_HEIGHT / 2, CLIFF_EDGE_Z - 0.5);
-  base.castShadow = true; base.receiveShadow = true;
-  outsideGroup.add(base);
-
-  // STAGGERED TERRACES — stepped ledges descending from the plateau down
-  // to the beach, so the cliff reads as a series of rocky platforms instead
-  // of one vertical slab.
-  const TERRACE_COUNT = 4;
-  for (let t = 0; t < TERRACE_COUNT; t++) {
-    // each terrace: lower in y, further out in z (toward the beach)
-    const yTop = -((t + 1) / (TERRACE_COUNT + 1)) * CLIFF_HEIGHT;
-    const stepDepthZ = 0.9 + Math.random() * 0.5;
-    // walk along X placing irregular wedges across the full cliff width
-    let x = -600;
-    while (x < 600) {
-      const w = 4 + Math.random() * 7;
-      const h = 1.0 + Math.random() * 1.2;
-      const d = stepDepthZ + Math.random() * 0.6;
-      // each segment's z protrusion grows with terrace index so steps
-      // walk diagonally outward toward the beach
-      const zOut = (t + 1) * 0.7 + (Math.random() - 0.3) * 0.4;
-      const piece = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), cliffMat);
-      piece.position.set(
-        x + w / 2 + (Math.random() - 0.5) * 0.6,
-        yTop - h / 2 + (Math.random() - 0.5) * 0.2,
-        CLIFF_EDGE_Z - 0.5 + zOut
-      );
-      piece.rotation.set(
-        (Math.random() - 0.5) * 0.15,
-        (Math.random() - 0.5) * 0.3,
-        (Math.random() - 0.5) * 0.18
-      );
-      piece.castShadow = true; piece.receiveShadow = true;
-      outsideGroup.add(piece);
-      x += w * (0.60 + Math.random() * 0.30);
-    }
-  }
-
-  // a few extra forward-protruding chunks bridge the terraces vertically
-  // so the staggered ledges feel connected and not pancake-stacked.
-  // Spread across the full extended cliff (count scaled with width).
-  for (let i = 0; i < 75; i++) {
-    const w = 2.2 + Math.random() * 3.0;
-    const h = 2.0 + Math.random() * 4.5;
-    const d = 1.0 + Math.random() * 1.4;
-    const cxx = -600 + Math.random() * 1200;
-    const yCenter = -CLIFF_HEIGHT + h / 2 + Math.random() * (CLIFF_HEIGHT - h);
-    const zOff = CLIFF_EDGE_Z - 0.5 + Math.random() * 0.4;
-    const chunk = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), cliffMat);
-    chunk.position.set(cxx, yCenter, zOff);
-    chunk.rotation.set(
-      (Math.random() - 0.5) * 0.18,
-      (Math.random() - 0.5) * 0.4,
-      (Math.random() - 0.5) * 0.22
-    );
-    chunk.castShadow = true; chunk.receiveShadow = true;
-    outsideGroup.add(chunk);
-  }
-
-  // CLIFF-EDGE OUTCROPS — boulders straddling the rim so the grass-to-cliff
-  // line isn't a perfect horizontal seam. half buried in grass, half exposed.
-  // Spread across the full extended cliff width.
-  for (let i = 0; i < 90; i++) {
-    const x = -600 + Math.random() * 1200;
-    const z = CLIFF_EDGE_Z + (Math.random() - 0.5) * 1.4;
-    if (nearStairs(x, z)) continue;                 // not on the staircase
-    const s = 0.6 + Math.random() * 1.2;
-    const tone = 0x6e + Math.floor(Math.random() * 0x1c);
-    const mat = new THREE.MeshStandardMaterial({
-      color: (tone << 16) | (tone << 8) | (tone + 4),
-      roughness: 0.97, flatShading: true
-    });
-    const r = new THREE.Mesh(new THREE.IcosahedronGeometry(s, 0), mat);
-    // straddle the cliff line: y around 0 (grass level) ± a bit
-    r.position.set(x, -0.2 + Math.random() * 0.7, z);
-    r.scale.set(1 + Math.random() * 0.6, 0.6 + Math.random() * 0.4, 1 + Math.random() * 0.5);
-    r.rotation.set(Math.random() * 0.6, Math.random() * Math.PI * 2, Math.random() * 0.6);
-    r.castShadow = true; r.receiveShadow = true;
-    outsideGroup.add(r);
-  }
-
-  // a few scattered icosahedron boulders along the cliff base for variety
-  for (let i = 0; i < 110; i++) {
-    const x = -600 + Math.random() * 1200;
-    const z = CLIFF_EDGE_Z - 0.5 + 0.6 + Math.random() * 1.6;
-    if (nearStairs(x, z)) continue;                 // not on the staircase
-    const s = 0.5 + Math.random() * 1.4;
-    const r = makeBoulder(s, false);
-    r.position.set(x, -CLIFF_HEIGHT + s * 0.35 + Math.random() * 0.2, z);
-    r.scale.multiply(new THREE.Vector3(1 + Math.random() * 0.5, 0.55 + Math.random() * 0.35, 1 + Math.random() * 0.5));
-    r.rotation.set(Math.random() * 0.5, Math.random() * Math.PI * 2, Math.random() * 0.5);
-    r.castShadow = true; r.receiveShadow = true;
-    outsideGroup.add(r);
-  }
-}
-
-// BEACH — tan sand running along the bottom of the cliff, gently duned so
-// it doesn't read as a flat strip from a high camera angle
-const beachMat = (() => {
-  // procedural sand texture — granular fleck pattern with subtle wet/dry
-  // shading so the beach reads as actual sand from above
-  const c = document.createElement('canvas'); c.width = c.height = 256;
-  const ctx = c.getContext('2d');
-  ctx.fillStyle = '#e8d2a0'; ctx.fillRect(0, 0, 256, 256);
-  // big patchy regions slightly darker (damp sand)
-  for (let i = 0; i < 18; i++) {
-    const x = Math.random() * 256, y = Math.random() * 256;
-    const r = 14 + Math.random() * 26;
-    const g = ctx.createRadialGradient(x, y, 0, x, y, r);
-    g.addColorStop(0, 'rgba(195, 168, 122, 0.32)');
-    g.addColorStop(1, 'rgba(195, 168, 122, 0)');
-    ctx.fillStyle = g;
-    ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
-  }
-  // grains — tiny dots for granular texture
-  for (let i = 0; i < 1800; i++) {
-    const v = Math.random();
-    const a = 0.18 + Math.random() * 0.22;
-    if (v < 0.6) ctx.fillStyle = `rgba(168,142,98,${a})`;
-    else if (v < 0.85) ctx.fillStyle = `rgba(245,225,180,${a})`;
-    else ctx.fillStyle = `rgba(110,84,54,${a * 0.8})`;
-    ctx.fillRect(Math.random() * 256, Math.random() * 256, 1.4, 1.4);
-  }
-  // a few darker pebble specks
-  for (let i = 0; i < 40; i++) {
-    ctx.fillStyle = `rgba(80,62,40,${0.35 + Math.random() * 0.3})`;
-    ctx.fillRect(Math.random() * 256, Math.random() * 256, 2, 2);
-  }
-  const tex = new THREE.CanvasTexture(c);
-  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
-  // ~7-unit square tiles along the 1200 × 14 strip (it was stretched ~24:1)
-  tex.repeat.set(170, 2);
-  tex.anisotropy = MAX_ANISO;
-  tex.encoding = THREE.sRGBEncoding;
-  return new THREE.MeshStandardMaterial({ map: tex, roughness: 0.96 });
-})();
-{
-  const beachDepth = BEACH_NEAR_Z - BEACH_FAR_Z; // 10 with new constants
-  // beach width matches the widened cliff (x = ±600) so the sand runs all
-  // the way along the shoreline instead of cutting off mid-view
-  const beachW = 1200;
-  const beachGeo = new THREE.PlaneGeometry(beachW, beachDepth + 4, 200, 24);
-  const bp = beachGeo.attributes.position;
-  for (let i = 0; i < bp.count; i++) {
-    const lx = bp.getX(i), ly = bp.getY(i);
-    // gentler dunes — small vertical range so the beach can't dip below
-    // the ocean surface and let the dark water bleed through the sand
-    const h =
-      Math.sin(lx * 0.06 + ly * 0.03) * 0.10 +
-      Math.cos(lx * 0.13 - ly * 0.08) * 0.06 +
-      Math.sin(lx * 0.31 + ly * 0.22) * 0.03;
-    bp.setZ(i, h);
-  }
-  beachGeo.computeVertexNormals();
-  const beach = new THREE.Mesh(beachGeo, beachMat);
-  beach.rotation.x = -Math.PI / 2;
-  // raised well above the ocean (BEACH_Y - 0.05) so dunes never dip below
-  beach.position.set(0, BEACH_Y + 0.4, (BEACH_NEAR_Z + BEACH_FAR_Z) / 2);
-  beach.receiveShadow = true;
-  outsideGroup.add(beach);
-
-  // SHORELINE ROCKS — fewer, in small clusters, mostly nearer the water line
-  // so the sand-to-water boundary isn't a perfectly clean stripe.
-  for (let i = 0; i < 30; i++) {
-    const x = -550 + Math.random() * 1100;
-    // bias toward the water edge so they break the shoreline, not the dunes
-    const z = BEACH_FAR_Z + 1 + Math.pow(Math.random(), 1.6) * (beachDepth - 4);
-    if (nearStairs(x, z)) continue;                 // not on the staircase/dock
-    const s = 0.28 + Math.random() * 0.5;
-    const r = makeBoulder(s, false);
-    r.position.set(x, BEACH_Y + s * 0.25, z);
-    r.scale.multiply(new THREE.Vector3(1 + Math.random() * 0.5, 0.45 + Math.random() * 0.3, 1 + Math.random() * 0.5));
-    r.rotation.set(Math.random() * 0.4, Math.random() * Math.PI * 2, Math.random() * 0.4);
-    r.castShadow = true; r.receiveShadow = true;
-    outsideGroup.add(r);
-  }
-}
-
-// OCEAN — stylized water: deep blue out at sea and teal over the shallows,
-// small rolling waves that break up a glittering path under the sun (and the
-// moon at night), the sky's colors reflected at grazing angles, and the
-// mountains' distance haze, so the far water melts into the horizon. Its
-// light comes from the sky colors themselves, so dusk, night and storms
-// carry over, and it writes straight to the screen like the sky dome does.
-const oceanUniforms = {
-  uTime: { value: 0 },
-  uHorizon: { value: new THREE.Color(0xff7e51) },
-  uZenith: { value: new THREE.Color(0x4b4f9e) },
-  uSunDir: { value: new THREE.Vector3(0, 0, -1) },
-  uSunColor: { value: new THREE.Color(0xffd39c) },
-  uSunStrength: { value: 0 },
-  uMoonDir: { value: new THREE.Vector3(0, 1, 0) },
-  uMoonStrength: { value: 0 },
-};
-const oceanMat = new THREE.ShaderMaterial({
-  uniforms: oceanUniforms,
-  vertexShader: `
-    varying vec3 vWorld;
-    void main() {
-      vec4 w = modelMatrix * vec4(position, 1.0);
-      vWorld = w.xyz;
-      gl_Position = projectionMatrix * viewMatrix * w;
-    }`,
-  fragmentShader: `
-    uniform float uTime, uSunStrength, uMoonStrength;
-    uniform vec3 uHorizon, uZenith, uSunDir, uSunColor, uMoonDir;
-    varying vec3 vWorld;
-    // one travelling wave's slope: direction, wavenumber, speed, height
-    vec2 wave(vec2 p, vec2 d, float k, float w, float a) {
-      return d * (a * k * cos(dot(d, p) * k - uTime * w));
-    }
-    float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
-    void main() {
-      vec3 toCam = cameraPosition - vWorld;
-      float dist = length(toCam);
-      vec3 V = toCam / dist;
-      // waves roll in toward the beach; far away they calm down so the
-      // surface doesn't shimmer at a few pixels per wave
-      vec2 sl = wave(vWorld.xz, vec2(0.28, 0.96), 0.32, 0.8, 0.16)
-              + wave(vWorld.xz, vec2(-0.5, 0.87), 0.55, 1.2, 0.08)
-              + wave(vWorld.xz, vec2(0.93, 0.37), 1.1, 1.9, 0.035)
-              + wave(vWorld.xz, vec2(-0.2, 0.98), 2.3, 2.7, 0.016)
-              + wave(vWorld.xz, vec2(0.7, -0.71), 3.7, 3.6, 0.008);
-      sl *= 1.0 / (1.0 + dist * 0.01);
-      vec3 N = normalize(vec3(-sl.x, 1.0, -sl.y));
-      float ndv = max(dot(N, V), 0.0);
-      float fres = 0.03 + 0.97 * pow(1.0 - ndv, 5.0);
-      vec3 R = reflect(-V, N);
-      R.y = abs(R.y);
-      vec3 sky = mix(uHorizon, uZenith, pow(smoothstep(0.0, 0.65, R.y), 0.8));
-      // the water's own color, lit by the sky: teal in the shallows near the
-      // beach, deep blue farther out
-      vec3 skyLight = (uHorizon + uZenith) * 0.65 + 0.015;
-      float shallow = smoothstep(${(BEACH_FAR_Z - 24).toFixed(1)}, ${(BEACH_FAR_Z - 1).toFixed(1)}, vWorld.z);
-      vec3 body = mix(vec3(0.07, 0.25, 0.42), vec3(0.16, 0.5, 0.56), shallow) * skyLight;
-      vec3 col = mix(body, sky, fres * 0.9);
-      // glitter paths: a tight core broken up by the waves, plus a soft sheen
-      float sd = max(dot(R, uSunDir), 0.0);
-      col += uSunColor * (pow(sd, 300.0) * 3.0 + pow(sd, 24.0) * 0.14) * uSunStrength;
-      float md = max(dot(R, uMoonDir), 0.0);
-      col += vec3(0.72, 0.8, 1.0) * (pow(md, 360.0) * 1.8 + pow(md, 30.0) * 0.08) * uMoonStrength;
-      // small white caps that come and go
-      vec2 g = vWorld.xz * vec2(0.16, 0.45);
-      vec2 id = floor(g), f = fract(g) - 0.5;
-      float h = hash(id);
-      float life = sin(fract(h * 7.0 + uTime * (0.06 + h * 0.05)) * 3.14159);
-      float cap = smoothstep(0.38, 0.05, abs(f.x)) * smoothstep(0.1, 0.0, abs(f.y + (h - 0.5) * 0.5))
-                * step(0.86, h) * life * (1.0 - smoothstep(25.0, 110.0, dist));
-      col += cap * 0.28 * skyLight;
-      // distance haze, matching the mountains'
-      col = mix(col, uHorizon, smoothstep(70.0, 640.0, dist) * 0.9);
-      gl_FragColor = vec4(col, 1.0);
-    }`,
-});
-{
-  // ocean: large water expanse beyond the beach, deep enough to run under
-  // the farthest mountain range (its waves animate in the shader)
-  const ocean = new THREE.Mesh(new THREE.PlaneGeometry(900, 420), oceanMat);
-  ocean.rotation.x = -Math.PI / 2;
-  // ocean sits just below the beach plane — water meets sand at z = BEACH_FAR_Z
-  ocean.position.set(0, BEACH_Y - 0.05, BEACH_FAR_Z - 210);
-  outsideGroup.add(ocean);
-}
-
 // ===========================================================
 // CLIFF STAIRCASE + ROWBOAT  (first-person can descend to the beach,
 // board the boat, and row the water; can't disembark except near land)
@@ -4308,7 +4587,9 @@ const STAIR_DECK_Z0 = -32.8;                    // outer edge overhangs the stai
 const STAIR_DECK_Z1 = -28.1;                    // inner edge sits on the grass (slightly smaller)
 const WATER_Y = BEACH_Y - 0.05;               // ocean surface
 // a wooden boat dock reaching from the sand out over the water
-const DOCK_X = -5.5, DOCK_HW = 1.1, DOCK_Z0 = -40.0, DOCK_Z1 = -45.5;
+const DOCK_X = -5.5, DOCK_HW = 1.1, DOCK_Z0 = -40.0, DOCK_Z1 = -50;
+const RAMP_Z = -37.4, RAMP_HW = 0.85;         // the ramp up to it from the sand
+const MOOR = { x: DOCK_X - 2.35, z: -47.3 };  // where the rowboat lies
 const DOCK_Y = WATER_Y + 0.85;   // lifted clear of the wave line
 // reusable lantern lamp (post + glowing lantern + point light, lit at night)
 const exteriorLamps = [];        // point lights, set by day/night
@@ -4531,245 +4812,953 @@ function makeRowboat({ len, beam, depth, bowRise = 0.2, sternRise = 0.08, transo
   // sun's shadow map (it only covers the cabin)
   return g;
 }
-let boatObj = null;
-{
-  const stepMat = matStandard(0x6a4a30, 0.85);
-  const railMat = matStandard(0x553a22, 0.7);
-  // top deck — flat platform flush with the plateau, bridging over the cliff face
-  const deck = new THREE.Mesh(new THREE.BoxGeometry(STAIR_DECK_X1 - STAIR_DECK_X0, 0.16, STAIR_DECK_Z1 - STAIR_DECK_Z0), stepMat);
-  deck.position.set((STAIR_DECK_X0 + STAIR_DECK_X1) / 2, -0.02, (STAIR_DECK_Z0 + STAIR_DECK_Z1) / 2);   // inner edge at the stair top; grows back onto the plateau
-  deck.castShadow = true; deck.receiveShadow = true; outsideGroup.add(deck);
-  const N = 13, runX = (STAIR_XR - STAIR_XL) / N;
-  // build one flight as solid steps (tread + riser as one tall block) that face
-  // ACROSS the path (wide in Z, short run in X) — a real staircase
-  function buildFlight(z, x0, x1, y0, y1, outerZ) {
-    const rise = y1 - y0;
-    for (let i = 0; i < N; i++) {
-      const f = (i + 0.5) / N;
-      const yTop = y0 + rise * f;
-      const h = Math.abs(rise) / N + 0.55;        // tall enough to close the riser to the next step
-      const step = new THREE.Mesh(new THREE.BoxGeometry(Math.abs(runX) + 0.06, h, STAIR_FW), stepMat);
-      step.position.set(x0 + (x1 - x0) * f, yTop - h / 2 + 0.07, z);
-      step.castShadow = true; step.receiveShadow = true; outsideGroup.add(step);
+// ==========================================================
+// SHORE — the cliff, the beach, the sea, the stairs and the dock
+// ==========================================================
+// Everything down here agrees on two things: tide(x), where the still water
+// meets the sand, and bed(x, z), how high the sand lies above that water (or
+// below it). The shaders work both out for themselves, and so does whoever
+// stands on the beach, so water, sand, foam and feet always meet. The waves
+// are the same sums on the GPU and here (the boat rides them).
+// The sea is lit and shown the way the MEADOW's lake is when that's in place;
+// otherwise by this world's own sky.
+// ==========================================================
+let boatObj = null, shoreBoat = null;
+const shore = (() => {
+  const group = new THREE.Group();
+  group.userData.noBake = true;               // (merged here already)
+  outsideGroup.add(group);
+  const rnd = mulberry32(4711), noise = makeNoise2D(51), LITE = QUALITY.mobile;
+  const clamp01 = v => Math.max(0, Math.min(1, v)), smooth = (a, b, v) => { const t = clamp01((v - a) / (b - a)); return t * t * (3 - 2 * t); };
+  const mix = (a, b, t) => a + (b - a) * t, num = v => v.toFixed(3);
+
+  // ---- where the sand lies ----
+  const TIDE = BEACH_FAR_Z - 0.2;
+  const tide = x => TIDE + 1.05 * Math.sin(x * 0.045 + 0.6) + 0.5 * Math.sin(x * 0.131 + 2.1) + 0.22 * Math.sin(x * 0.41 + 0.4);
+  function bed(x, z) {
+    const u = tide(x) - z, d = 0.085 * u + 0.0022 * u * u;
+    const lumps = 0.028 * Math.sin(x * 0.31 + z * 0.22) + 0.022 * Math.sin(x * 0.13 - z * 0.4 + 2);
+    if (u > 0) return -14 * (1 - Math.exp(-d / 14)) + lumps * Math.min(1, u);
+    const s = -u, up = Math.max(0, s - 8.5);
+    return 0.062 * s + 0.05 * Math.exp(-(s - 4.2) * (s - 4.2) / 0.8) + 0.05 * up * Math.sqrt(up) + lumps * Math.min(1, s);
+  }
+  const GROUND = `
+    float tide(float x) { return ${num(TIDE)} + 1.05 * sin(x * 0.045 + 0.6) + 0.5 * sin(x * 0.131 + 2.1) + 0.22 * sin(x * 0.41 + 0.4); }
+    float bed(vec2 p, float u) {
+      float lumps = 0.028 * sin(p.x * 0.31 + p.y * 0.22) + 0.022 * sin(p.x * 0.13 - p.y * 0.4 + 2.0), s = -u, d = 0.085 * u + 0.0022 * u * u;
+      return u > 0.0 ? -14.0 * (1.0 - exp(-d / 14.0)) + lumps * min(1.0, u) : 0.062 * s + 0.05 * exp(-(s - 4.2) * (s - 4.2) / 0.8) + lumps * min(1.0, s);
+    }`;
+
+  // ---- the waves ----
+  // Out at sea a long swell. Near the beach waves come in one after another,
+  // closer together as it gets shallow, rear up, break and run up the sand.
+  const EACH = 6.4;                           // seconds from one to the next
+  const SWELL = [[0.10, 0.30, 0.80, 0.060, 0], [-0.21, 0.36, 1.02, 0.035, 1.3], [0.52, 0.44, 1.5, 0.018, 4]];   // direction x, z; speed; height; start
+  const SURF = `
+    float waveSize(float n, float x) { return 0.6 + 0.55 * (0.5 + 0.5 * sin(x * 0.06 + n * 2.4)) * (0.75 + 0.25 * sin(n * 5.1)); }
+    // u: how far out. Gives how high the water stands, the foam at the crest and the foam it leaves
+    vec3 surf(float x, float u, float t, float rough) {
+      float beat = t / ${num(EACH)} + 0.16 * sin(x * 0.071 + 1.0) + 0.11 * sin(x * 0.19 + t * 0.021) + 0.05 * sin(x * 0.43 + 2.0);
+      float ph = beat + 1.15 * log(1.0 + max(u, 0.0) / 4.5), n = floor(ph), f = ph - n;
+      float size = waveSize(f > 0.8 ? n + 1.0 : n, x), crest = max(exp(-f * 5.5), smoothstep(0.8, 1.0, f));
+      float tall = rough * (0.045 * (1.0 - smoothstep(10.0, 34.0, u)) + 0.20 * exp(-(u - 3.4) * (u - 3.4) / 9.0)) * smoothstep(-0.2, 1.6, u);
+      float broke = (1.0 - smoothstep(2.8 * size, 5.6 * size, u)) * smoothstep(-0.6, 0.5, u);
+      float b = fract(beat), run = b < 0.3 ? sin(b / 0.3 * 1.5708) : pow(max(cos((b - 0.3) / 0.7 * 1.5708), 0.0), 1.2);
+      float wash = (0.022 + 0.115 * run * waveSize(floor(beat), x)) * (0.6 + 0.4 * rough);
+      return vec3(tall * size * crest + wash * (1.0 - smoothstep(-0.2, 2.6, u)), broke * (exp(-f * 7.0) + smoothstep(0.95, 1.0, f)), broke * exp(-f * 1.8));
+    }`;
+  const waveSize = (n, x) => 0.6 + 0.55 * (0.5 + 0.5 * Math.sin(x * 0.06 + n * 2.4)) * (0.75 + 0.25 * Math.sin(n * 5.1));
+  // the same here: how high the water stands over its still level
+  function rise(x, z, t) {
+    const u = tide(x) - z, rough = U.uRough.value;
+    let h = 0;
+    for (const [kx, kz, w, a, p] of SWELL) h += a * Math.sin(kx * x + kz * z - t * w + p);
+    h *= rough * smooth(1, 16, u);
+    const ph = t / EACH + 0.16 * Math.sin(x * 0.071 + 1) + 0.11 * Math.sin(x * 0.19 + t * 0.021) + 0.05 * Math.sin(x * 0.43 + 2) + 1.15 * Math.log(1 + Math.max(u, 0) / 4.5);
+    const n = Math.floor(ph), f = ph - n, crest = Math.max(Math.exp(-f * 5.5), smooth(0.8, 1, f));
+    return h + rough * (0.045 * (1 - smooth(10, 34, u)) + 0.2 * Math.exp(-(u - 3.4) * (u - 3.4) / 9)) * smooth(-0.2, 1.6, u) * waveSize(f > 0.8 ? n + 1 : n, x) * crest;
+  }
+
+  // ---- two small pictures of noise, worked out once ----
+  // ruffle: how a wind-ruffled surface slopes, fine (r, g) and coarse (b, a).
+  // grain: soft patches (r), finer ones (g), the lace foam lies in (b), grit (a)
+  const pictures = (() => {
+    const N = 256, r = mulberry32(23), ease = t => t * t * (3 - 2 * t);
+    const lumps = (cells, octaves) => {
+      const out = new Float32Array(N * N);
+      for (let o = 0, amp = 0.5, n = cells; o < octaves; o++, amp *= 0.5, n *= 2) {
+        const g = Float32Array.from({ length: n * n }, r);
+        for (let j = 0; j < N; j++) {
+          const y = j / N * n, y0 = y | 0, fy = ease(y - y0), a = y0 * n, b = (y0 + 1) % n * n;
+          for (let i = 0; i < N; i++) {
+            const x = i / N * n, x0 = x | 0, x1 = (x0 + 1) % n, fx = ease(x - x0);
+            out[j * N + i] += amp * mix(mix(g[a + x0], g[a + x1], fx), mix(g[b + x0], g[b + x1], fx), fy);
+          }
+        }
+      }
+      return out;
+    };
+    // bubbles: a point in each cell; the lace runs where two are equally near
+    const lace = (cells) => {
+      const px = Float32Array.from({ length: cells * cells }, r), py = Float32Array.from({ length: cells * cells }, r), out = new Float32Array(N * N);
+      for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
+        const x = i / N * cells, y = j / N * cells, cx = x | 0, cy = y | 0;
+        let a = 9, b = 9;
+        for (let v = -1; v <= 1; v++) for (let w = -1; w <= 1; w++) {
+          const k = ((cy + v + cells) % cells) * cells + (cx + w + cells) % cells;
+          const d = Math.hypot(cx + w + px[k] - x, cy + v + py[k] - y);
+          if (d < a) { b = a; a = d; } else if (d < b) b = d;
+        }
+        out[j * N + i] = 1 - Math.min(1, (b - a) / 0.55);
+      }
+      return out;
+    };
+    const texture = channels => {
+      const data = new Uint8Array(N * N * 4);
+      channels.forEach((c, k) => { for (let i = 0; i < N * N; i++) data[i * 4 + k] = Math.max(0, Math.min(255, Math.round(c[i] * 255))); });
+      const tex = new THREE.DataTexture(data, N, N, THREE.RGBAFormat);
+      tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+      tex.magFilter = THREE.LinearFilter; tex.minFilter = THREE.LinearMipmapLinearFilter;
+      tex.generateMipmaps = true; tex.anisotropy = MAX_ANISO; tex.needsUpdate = true;
+      return tex;
+    };
+    const slopes = (h, k) => [[1, 0], [0, 1]].map(([dx, dy]) => h.map((_, q) => {
+      const i = q % N, j = q / N | 0, at = (a, b) => h[((b + N) % N) * N + (a + N) % N];
+      return 0.5 + (at(i - dx, j - dy) - at(i + dx, j + dy)) * k;
+    }));
+    const spread = c => c.map(v => (v - 0.47) * 1.9 + 0.5);
+    const soft = lumps(8, 4), two = lace(9), three = lace(21);
+    return {
+      ruffle: texture([...slopes(lumps(16, 3), 3.4), ...slopes(lumps(6, 4), 5.2)]),
+      grain: texture([spread(soft), spread(lumps(20, 3)), two.map((v, i) => 0.62 * v + 0.38 * three[i]), Float32Array.from({ length: N * N }, r)]),
+    };
+  })();
+
+  // ---- what the shaders know ----
+  const U = {
+    uTime: { value: 0 }, uRough: { value: 1 },
+    uRuffle: { value: pictures.ruffle }, uGrain: { value: pictures.grain },
+    uToLight: { value: new THREE.Vector3(0, 1, 0) },
+    uSeaSun: { value: new THREE.Vector3() }, uSeaSky: { value: new THREE.Vector3() }, uSeaShown: { value: 1 }, uGlitter: { value: 0 },
+    uHorizon: { value: new THREE.Color() }, uZenith: { value: new THREE.Color() }, uSunGlow: { value: new THREE.Vector3() },
+    uValley: { value: 0 }, uSkyMap: { value: null }, uPicture: { value: null }, uProj: { value: new THREE.Matrix4() },
+    uWall: { value: new THREE.Vector3() }, uReach: { value: 640 },
+    uLampAt: { value: new THREE.Vector3() }, uLamp: { value: new THREE.Vector3() },
+    uBoat: { value: new THREE.Vector4(0, 0, 0, 1) }, uWake: { value: 0 }, uNear: { value: null },
+    uRock: { value: null },
+  };
+  const share = (shader, names) => { for (const n of names) shader.uniforms[n] = U[n]; };
+
+  // ---- grids that are fine near the middle and coarse far off ----
+  function axis(from, core, step, reach, grow) {      // from … core evenly, then in ever longer steps to reach
+    const out = [];
+    for (let v = from; v < core; v += step) out.push(v);
+    for (let v = core, s = step; v < reach; v += s, s *= grow) out.push(v);
+    out.push(reach);
+    return out;
+  }
+  const bothWays = a => [...a.slice(1).reverse().map(v => -v), ...a];
+  function sheet(across, along, at, flip) {           // at(i, j) → [x, y, z]
+    const nx = across.length, nz = along.length, pos = new Float32Array(nx * nz * 3), idx = [];
+    for (let i = 0, o = 0; i < nx; i++) for (let j = 0; j < nz; j++, o += 3) {
+      const p = at(across[i], along[j], i, j);
+      pos[o] = p[0]; pos[o + 1] = p[1]; pos[o + 2] = p[2];
+      if (!i || !j) continue;
+      const a = (i - 1) * nz + j - 1, b = a + 1, c = i * nz + j - 1, d = c + 1;
+      if (flip) idx.push(a, b, c, b, d, c); else idx.push(a, c, b, b, c, d);
     }
-    for (let k = 0; k <= N; k += 3) {               // outer handrail posts
-      const f = k / N;
-      const post = new THREE.Mesh(new THREE.BoxGeometry(0.07, 1.0, 0.07), railMat);
-      post.position.set(x0 + (x1 - x0) * f, y0 + rise * f + 0.5, outerZ);
-      outsideGroup.add(post);
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    geo.setIndex(idx);
+    return geo;
+  }
+
+  // ==========================================================
+  // THE CLIFF — beds of rock of uneven thickness, split into blocks, that
+  // stand out here and lie back there; buttresses and coves along its length
+  // ==========================================================
+  const WALL = CLIFF_EDGE_Z - 0.22;
+  const luck = (a, b, c) => { const s = Math.sin(a * 12.9898 + b * 78.233 + c * 37.719) * 43758.5453; return s - Math.floor(s); };
+  const byStairs = x => 1 - smooth(0.2, 2.6, x) - (1 - smooth(-17, -14.2, x));       // 1 behind the staircase
+  function rock(x, y) {           // → how far it stands out (m), and how deep in a crack this is (0..1)
+    const h = clamp01((y + CLIFF_HEIGHT) / CLIFF_HEIGHT);
+    const bulk = Math.max(0.15, 1.35 + 1.7 * noise(x * 0.045, 0.3) + 0.8 * noise(x * 0.12, 7.7)) * (0.55 + 0.45 * (1 - h)) + 1.1 * Math.pow(1 - h, 1.6);
+    const yy = y + 0.5 * noise(x * 0.06, 9.1) + 0.1 * noise(x * 0.35, y * 0.25);
+    const q = yy * 0.78 + 0.36 * Math.sin(yy * 1.55 + 1), b = Math.floor(q), fb = q - b;
+    const wide = 1.5 + 1.9 * luck(b, 1, 0), xx = (x + 0.32 * noise(x * 0.5, y * 0.55)) / wide + 7 * luck(b, 2, 0), c = Math.floor(xx), fc = xx - c;
+    const joint = 1 - smooth(0.02, 0.2, Math.min(fc, 1 - fc) * wide), seam = 1 - smooth(0.02, 0.2, Math.min(fb, 1 - fb) / 0.78);
+    const block = (luck(b, c, 3) - 0.5) * 0.8 + (luck(b, 5, 1) - 0.5) * 0.75 + 0.16 * (fb - 0.5);
+    const fine = 0.11 * noise(x * 1.1, y * 1.2) + 0.05 * noise(x * 2.9, y * 2.7);
+    const crack = Math.max(joint * 0.8, seam);
+    const out = bulk + block + fine - 0.26 * crack;
+    const tight = byStairs(x);
+    // behind the stairs there's no room to stand out: it lies back instead, under its own rim
+    const flat = mix(0, -0.62 + (block + fine) * 0.42 - 0.2 * crack, smooth(-0.5, -1.7, y));
+    return [Math.max(mix(out, flat, tight), tight > 0.5 ? -1.2 : 0.02), crack];
+  }
+  // how far out the foot of the cliff reaches, for whoever walks along it
+  const foot = x => WALL - Math.max(...[-11.2, -10.6, -9.9].map(y => Math.max(rock(x, y)[0], rock(x + 0.35, y)[0], rock(x - 0.35, y)[0])));
+  const lin = hex => new THREE.Color(hex).convertSRGBToLinear();
+  // Stone, colored by where in the world it is, so the cliff and what has come
+  // off it are of one piece: a fine and a wide layer of the same picture. The
+  // relief comes from how light the picture is there and one pixel over.
+  const STONE = `
+    uniform sampler2D uRock, uGrain;
+    vec3 stoneWay, stoneNear, stoneWide;
+    vec3 stoneAt(vec3 p, float s) { return texture2D(uRock, p.xy * s).rgb * stoneWay.z + texture2D(uRock, p.zy * s).rgb * stoneWay.x + texture2D(uRock, p.xz * s).rgb * stoneWay.y; }
+    vec3 stone(vec3 p, vec3 n) {
+      stoneWay = pow(abs(n), vec3(4.0)); stoneWay /= stoneWay.x + stoneWay.y + stoneWay.z;
+      stoneNear = stoneAt(p, 0.42); stoneWide = stoneAt(p + 3.7, 0.083);
+      return stoneNear * (0.35 + stoneWide * 1.25) * 2.35;
+    }`;
+  const RELIEF = deep => `#include <normal_fragment_maps>
+    {
+      vec3 px = dFdx(vSnowAt), py = dFdy(vSnowAt);
+      float far = length(vViewPosition), much = ${num(deep)} * (1.0 - smoothstep(5.0, 55.0, far));
+      // broken faces rather than one smooth skin
+      vec3 face = normalize(cross(dFdx(vViewPosition), dFdy(vViewPosition)));
+      normal = normalize(mix(normal, face * sign(dot(face, normal)), FACETS));
+      if (much > 0.001) {
+        float h = stoneNear.g + stoneWide.g * 1.4;
+        float hx = stoneAt(vSnowAt + px, 0.42).g + stoneAt(vSnowAt + px + 3.7, 0.083).g * 1.4 - h, hy = stoneAt(vSnowAt + py, 0.42).g + stoneAt(vSnowAt + py + 3.7, 0.083).g * 1.4 - h;
+        vec3 vx = -dFdx(vViewPosition), vy = -dFdy(vViewPosition), r1 = cross(vy, normal), r2 = cross(normal, vx);
+        float det = dot(vx, r1);
+        normal = normalize(abs(det) * normal - sign(det) * (hx * r1 + hy * r2) * much);
+      }
+    }`;
+  const cliffMat = new THREE.MeshStandardMaterial({ roughness: 0.96, vertexColors: true });
+  cliffMat.extensions = { derivatives: true };
+  {
+    const S = LITE ? 0.6 : 0.23, across = bothWays(axis(0, LITE ? 24 : 34, S, 600, 1.045));
+    const ys = [];
+    for (let y = -CLIFF_HEIGHT - 0.6; y < -0.3; y += LITE ? 0.42 : 0.165) ys.push(y);
+    const LIP = 5, along = [...ys, ...Array.from({ length: LIP }, (_, k) => k + 1)], cracks = [];
+    const geo = sheet(across, along, (x, v, i, j) => {
+      if (j < ys.length) { const [out, crack] = rock(x, v); cracks.push(crack); return [x, v, WALL - out]; }
+      // over the rim and in under the grass
+      const top = Math.max(rock(x, -0.3)[0], 0.02), k = v / LIP;
+      cracks.push(0);
+      return [x + 0.08 * noise(x * 2, v), k < 1 ? mix(-0.2, -0.07, Math.sqrt(k)) + 0.05 * noise(x * 1.3, v * 0.6) * (1 - k) : -0.16, k < 1 ? WALL - top * (1 - k * 0.9) : CLIFF_EDGE_Z + 0.6];
+    }, true);
+    geo.computeVertexNormals();
+    // its own shade: dark in the cracks and under what stands out, every bed a little different, earth and moss at the rim
+    const P = geo.attributes.position, Nn = geo.attributes.normal, col = new Float32Array(P.count * 3), ny = along.length;
+    const WARM = lin(0xa89d8c), COOL = lin(0x85888d), MOSS = lin(0x66703e), DAMP = lin(0x595951), c = new THREE.Color();
+    for (let k = 0; k < P.count; k++) {
+      const x = P.getX(k), y = P.getY(k), z = P.getZ(k), j = k % ny;
+      let over = 0;                           // how far the rock above stands out over this place
+      for (const up of LITE ? [1, 2, 4] : [2, 5, 9]) if (j + up < ys.length) over = Math.max(over, (z - P.getZ(k + up)) / (0.35 + (ys[1] - ys[0]) * up * 0.57));
+      const b = Math.floor((y + 0.5 * noise(x * 0.06, 9.1)) * 0.78);
+      c.copy(WARM).lerp(COOL, clamp01(luck(b, 8, 2) * 0.8 + 0.35 * noise(x * 0.08, y * 0.3)));
+      const green = clamp01(smooth(0.35, 0.8, Nn.getY(k)) * smooth(-7, -0.6, y) + smooth(-1.6, -0.3, y) * 0.55 + 0.4 * noise(x * 0.4, y * 0.8) * smooth(-4, 0, y));
+      c.lerp(MOSS, 0.85 * green).lerp(DAMP, 0.6 * smooth(-10.2, -11.6, y));
+      const shade = (1 - 0.62 * cracks[k]) * (1 - 0.55 * clamp01(over)) * mix(1, 0.62, byStairs(x) * smooth(0, -2, y));
+      col[k * 3] = c.r * shade; col[k * 3 + 1] = c.g * shade; col[k * 3 + 2] = c.b * shade;
+    }
+    geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+    cliffMat.onBeforeCompile = shader => {
+      share(shader, ['uRock', 'uGrain']);
+      shader.fragmentShader = shader.fragmentShader
+        .replace('#include <common>', '#include <common>\n#define FACETS 0.55\n' + STONE)
+        .replace('#include <color_fragment>', `
+          {
+            diffuseColor.rgb = stone(vSnowAt, normalize(vSnowN));
+            // (rain has run down it in streaks)
+            float run = texture2D(uGrain, vec2(vSnowAt.x * 0.09, vSnowAt.y * 0.011)).g;
+            diffuseColor.rgb *= mix(1.0, 0.72 + 0.56 * run, stoneWay.z);
+          }
+          #include <color_fragment>`)
+        .replace('#include <normal_fragment_maps>', RELIEF(0.06));
+    };
+    cliffMat.customProgramCacheKey = () => 'cliff';
+    snowCap.dust(cliffMat);
+    const wall = new THREE.Mesh(geo, cliffMat);
+    wall.name = 'cliff'; wall.raycast = () => {};
+    group.add(wall);
+  }
+
+  // ==========================================================
+  // STONES — one boulder and one crag, turned and stretched every which way.
+  // Hand-built shapes stand in until the detailed ones arrive (see MODELS)
+  // ==========================================================
+  const lying = [];                            // { x, z, r } of what lies on the sand, for its shade
+  const laid = [];                             // [name of the model, mesh]
+  // where: [x, y, z, size, stretch x, y, z, turn x, y, z]
+  function lay(model, where, { mossy = false, parent = group, cast = false } = {}) {
+    const m = new THREE.Matrix4(), q = new THREE.Quaternion(), e = new THREE.Euler(), p = new THREE.Vector3(), s = new THREE.Vector3(), tone = new THREE.Color();
+    const mesh = new THREE.InstancedMesh(mossy ? BOULDERS.mossy[1] : BOULDERS.bare[2], boulderMat, where.length);
+    where.forEach(([x, y, z, size, sx, sy, sz, rx, ry, rz], i) => {
+      mesh.setMatrixAt(i, m.compose(p.set(x, y, z), q.setFromEuler(e.set(rx, ry, rz)), s.set(sx, sy, sz).multiplyScalar(size)));
+      const l = 0.8 + 0.3 * luck(i, x, 4), warm = 0.05 * (luck(i, z, 6) - 0.5);
+      mesh.setColorAt(i, tone.setRGB(l * (1 + warm), l, l * (1 - warm)));
+    });
+    mesh.castShadow = cast; mesh.receiveShadow = cast;
+    mesh.frustumCulled = false;                // (its bounds are one stone's)
+    mesh.raycast = () => {};
+    mesh.userData.standIn = mesh.geometry;     // (few triangles: what casts its shadow on the meadow)
+    mesh.userData.mossy = mossy;
+    parent.add(mesh);
+    laid.push([model, mesh]);
+    return mesh;
+  }
+  // the detailed ones have arrived
+  const stoneMats = {};
+  function dress(model, { mesh }) {
+    const geo = mesh.geometry;
+    if (!geo.userData.set) {                   // (the size and seat of the stand-ins)
+      if (model === 'crag') geo.scale(0.8, 0.8, 0.8).translate(0, -0.35, 0); else geo.scale(1.06, 1.06, 1.06).translate(0, -0.6, 0);
+      geo.userData.set = true;
+    }
+    for (const [name, m] of laid) if (name === model) {
+      const key = model + (m.userData.mossy ? ' mossy' : '');
+      if (!stoneMats[key]) {
+        const mat = stoneMats[key] = mesh.material.clone();
+        mat.roughness = 0.95;
+        mat.onBeforeCompile = shader => {
+          share(shader, ['uRock', 'uGrain']);
+          shader.fragmentShader = shader.fragmentShader.replace('#include <common>', '#include <common>\n' + STONE).replace('#include <color_fragment>', `
+            {
+              vec4 g = texture2D(uGrain, vSnowAt.xz * 0.23 + vSnowAt.y * 0.11);
+              // of its own picture only the shade: cracks and hollows
+              float own = dot(diffuseColor.rgb, vec3(0.3, 0.6, 0.1));
+              own = mix(0.75, clamp(0.25 + own * 1.9, 0.3, 1.3), smoothstep(0.015, 0.07, own));
+              diffuseColor.rgb = stone(vSnowAt, normalize(vSnowN)) * own * vec3(0.285, 0.268, 0.236);
+              ${m.userData.mossy ? `float moss = smoothstep(0.35, 0.85, normalize(vSnowN).y + (g.r - 0.5) * 0.9) * 0.8;
+              diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.13, 0.17, 0.05) * (0.6 + 0.8 * g.g), moss);`
+              : `// wet and weedy up to where the waves reach, and seen through water below it
+              float up = vSnowAt.y - ${num(WATER_Y)}, wet = 1.0 - smoothstep(0.12, 0.34, up + (g.r - 0.5) * 0.18);
+              diffuseColor.rgb *= mix(vec3(1.0), vec3(0.42, 0.44, 0.38), wet);
+              diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.05, 0.075, 0.025), wet * 0.55 * smoothstep(-0.7, 0.0, up) * smoothstep(0.35, 0.7, g.g));
+              diffuseColor.rgb *= exp(-max(-up, 0.0) * 2.2 * vec3(0.55, 0.10, 0.08));`}
+            }
+            #include <color_fragment>`);
+        };
+        mat.customProgramCacheKey = () => 'stone' + (m.userData.mossy ? ' mossy' : '');
+        snowCap.dust(mat);
+      }
+      m.geometry = geo; m.material = stoneMats[key];
     }
   }
-  buildFlight(STAIR_F1_Z, STAIR_XR, STAIR_XL, 0, STAIR_Y_MID, STAIR_F1_Z + STAIR_FW / 2);
-  buildFlight(STAIR_F2_Z, STAIR_XL, STAIR_XR, STAIR_Y_MID, STAIR_Y_BOT, STAIR_F2_Z - STAIR_FW / 2);
-  // turn landing at the switchback (bigger base, bridges the two flights)
-  const landing = new THREE.Mesh(new THREE.BoxGeometry(STAIR_FW, 0.18, (STAIR_F1_Z - STAIR_F2_Z) + STAIR_FW + 0.7), stepMat);
-  landing.position.set(STAIR_XL - STAIR_FW / 2, STAIR_Y_MID - 0.04, (STAIR_F1_Z + STAIR_F2_Z) / 2);   // +x edge at XL so the lower flight isn't buried
-  landing.castShadow = true; landing.receiveShadow = true; outsideGroup.add(landing);
-  // lamp at the top of the stairs
-  makeLamp(STAIR_XR + 1.9, 0, -29.8, 1.7);
-
-  // ----- BOAT DOCK — boards on stringers and round pilings, reaching from the sand out over the water -----
-  // (no shadow flags: the sun's shadow map only covers the cabin, so down here
-  // they'd only add shadow-pass triangles)
+  const stack = [-21.5, tide(-21.5) - 15.5];   // the rock that stands in the sea
   {
-    const plankMat = matStandard(0x6a4a30, 0.85);
-    const plankMat2 = matStandard(0x75533a, 0.85);   // every third board a shade lighter
-    const beamMat = matStandard(0x4e3622, 0.9);
-    // deck boards run across the dock with slim gaps; the walkway top stays at DOCK_Y + 0.06
-    const board = rbox(DOCK_HW * 2, 0.06, 0.2, 0.016, 1);
-    let k = 0;
-    for (let zz = DOCK_Z0 - 0.11; zz > DOCK_Z1; zz -= 0.2275) {
-      const b = new THREE.Mesh(board, k++ % 3 === 1 ? plankMat2 : plankMat);
-      b.position.set(DOCK_X + (Math.random() - 0.5) * 0.05, DOCK_Y + 0.03, zz);
-      b.rotation.y = (Math.random() - 0.5) * 0.015;
-      outsideGroup.add(b);
+    const near = [], far = [], crags = [];
+    const turn = () => [(rnd() - 0.5) * 0.7, rnd() * 6.28, (rnd() - 0.5) * 0.7];
+    const put = (x, z, size, { sink = 0.28, squash = 0.78, y = null } = {}) => {
+      const sy = squash * (0.85 + rnd() * 0.3), at = [x, (y === null ? Math.max(WATER_Y + bed(x, z), WATER_Y - 0.3 * size) : y) + size * sy * (0.5 - sink), z, size, 0.9 + rnd() * 0.45, sy, 0.9 + rnd() * 0.45, ...turn()];
+      (Math.abs(x) < 62 && size > (LITE ? 1.2 : 0.45) ? near : far).push(at);       // (small ones and far ones: the plainer boulder)
+      if (y === null && Math.abs(x) < 62) lying.push({ x, z, r: size * 1.15 });
+    };
+    const clear = (x, z, r = 0) => x > -14.6 - r && x < 0.4 + r && z > -52 || Math.hypot(x - 8, z + 37.8) < 3.4 + r;
+    // fallen from the cliff: big ones close under it, smaller ones round them
+    for (let x = -59; x < 60; x += 2.2 + rnd() * 3.6) {
+      const big = 0.55 + rnd() * rnd() * 1.5, z = foot(x) - big * (0.1 + rnd() * 0.5);
+      if (clear(x, z, big)) continue;
+      put(x, z, big);
+      for (let k = rnd() * 4 | 0; k > 0; k--) { const a = rnd() * 6.28, d = big * (1.1 + rnd() * 1.2), px = x + Math.cos(a) * d, pz = z - Math.abs(Math.sin(a)) * d; if (!clear(px, pz, 0.4)) put(px, pz, 0.16 + rnd() * 0.3); }
     }
-    for (const sx of [-1, 1]) {   // stringers under the board ends
-      const s = new THREE.Mesh(rbox(0.12, 0.14, DOCK_Z0 - DOCK_Z1, 0.03, 1), beamMat);
-      s.position.set(DOCK_X + sx * (DOCK_HW - 0.14), DOCK_Y - 0.07, (DOCK_Z0 + DOCK_Z1) / 2);
-      outsideGroup.add(s);
+    for (let i = 0; i < (LITE ? 60 : 120); i++) { const x = (rnd() < 0.5 ? -1 : 1) * (62 + rnd() * 520), s = 0.6 + rnd() * 1.6; put(x, foot(x) - s * 0.4, s); }
+    // at the water's edge and out in it
+    for (const [x, u, s] of [[-17.5, 1.2, 0.75], [-18.6, 2.6, 0.5], [-16.6, 0.2, 0.32], [15.8, 2.2, 0.95], [17.3, 3.5, 0.6], [14.6, 0.8, 0.34], [18.3, 1.5, 0.3], [27, 11, 1.35], [28.4, 12.6, 0.8],
+      [-30, 4, 0.9], [-33, 1, 0.6], [36, 1.6, 0.8], [41, 5.5, 1.2], [-46, 6, 1.4], [-49, 2.5, 0.7], [54, 3, 1.0]]) put(x, tide(x) - u, s, { sink: 0.22 });
+    for (let i = 0; i < 26; i++) { const x = (rnd() < 0.5 ? -1 : 1) * (62 + rnd() * 460); put(x, tide(x) - rnd() * 7 + 1, 0.4 + rnd() * 1.1); }
+    // along the rim, half in the grass
+    for (let x = -58; x < 60; x += 4 + rnd() * 7) if (x < -14.5 || x > 0.6) put(x, CLIFF_EDGE_Z - 0.35 - rnd() * 0.5, 0.35 + rnd() * 0.65, { y: -0.18, sink: 0.4 });
+    for (let i = 0; i < 40; i++) put((rnd() < 0.5 ? -1 : 1) * (62 + rnd() * 460), CLIFF_EDGE_Z - 0.4, 0.5 + rnd() * 0.9, { y: -0.2, sink: 0.35 });
+    // the stack, with rubble round its foot, and split pillars leaning on the cliff
+    const [sx, sz] = stack, floor = WATER_Y + bed(sx, sz);
+    crags.push([sx, floor + 0.9, sz, 4.3, 1.05, 1.0, 1.0, 0.03, 0.7, -0.05], [sx + 3.1, floor + 0.4, sz + 1.4, 2.5, 1.1, 0.8, 1.1, -0.06, 2.6, 0.1]);
+    for (const [dx, dz, s] of [[-3.6, 1.2, 1.7], [-2.2, 3.1, 1.2], [1.2, 3.7, 1.5], [4.9, 0.2, 1.1], [-0.6, -3.6, 1.6], [3.4, -2.6, 1.3]]) put(sx + dx, sz + dz, s, { y: WATER_Y - 0.5, sink: 0.3 });
+    for (const [x, s, ry] of [[-28, 4.2, 2.95], [13.2, 3.6, 1.7], [23.5, 4.6, 3.3], [-41, 4.4, 1.5], [44, 4.2, 2.8]]) {
+      const z = foot(x) + s * 0.34; crags.push([x, -11.8 + s * 0.3, z, s, 1.25, 0.85 + 0.25 * luck(x, s, 1), 1.0, -0.06, ry, 0.03]); lying.push({ x, z, r: s });
     }
-    // round pilings along both edges, their rounded tops standing above the deck
-    const pile = rcyl(0.085, 2.3, 0.035, 12, 2);
-    for (let zz = DOCK_Z0 - 0.4; zz >= DOCK_Z1; zz -= 1.6) {
-      for (const sx of [-1, 1]) {
-        const p = new THREE.Mesh(pile, beamMat);
-        p.position.set(DOCK_X + sx * (DOCK_HW + 0.05), DOCK_Y - 0.85, zz);
-        outsideGroup.add(p);
+    lay('boulder', near); lay('boulder-far', far); lay('crag', crags);
+    // pebbles where the highest waves leave them, and grit under the cliff
+    const m = new THREE.Matrix4(), q = new THREE.Quaternion(), n = LITE ? 160 : 420, pebbles = new THREE.InstancedMesh(BOULDERS.bare[1], boulderMat, n), tone = new THREE.Color();
+    for (let i = 0; i < n; i++) {
+      let x, z; do { x = (rnd() - 0.5) * 84; const s = rnd() < 0.62 ? 2.2 + rnd() * rnd() * 3 : 7 + rnd() * 3; z = Math.min(tide(x) + s, foot(x) - 0.1); } while (Math.abs(x - DOCK_X) < 1.1 && z < -36.8);
+      const s = 0.02 + rnd() * rnd() * 0.075;
+      pebbles.setMatrixAt(i, m.compose(new THREE.Vector3(x, WATER_Y + bed(x, z) + s * 0.25, z), q.setFromEuler(new THREE.Euler(rnd(), rnd() * 6, rnd())), new THREE.Vector3(s * (1 + rnd()), s * 0.7, s * (1 + rnd()))));
+      const l = 0.55 + rnd() * 0.75; pebbles.setColorAt(i, tone.setRGB(l * (0.95 + rnd() * 0.15), l, l * (0.9 + rnd() * 0.12)));
+    }
+    pebbles.frustumCulled = false; pebbles.raycast = () => {};
+    group.add(pebbles);
+  }
+
+  // ==========================================================
+  // THE SAND, from the foot of the cliff to where the sea is too deep to see it
+  // ==========================================================
+  {
+    const across = bothWays(axis(0, 40, LITE ? 1 : 0.5, 600, 1.09)), out = axis(-12.5, -2.5, 0.5, -2.4, 1).concat(axis(-2.1, 9, LITE ? 0.6 : 0.3, 130, 1.16));
+    const geo = sheet(across, out, (x, u) => { const z = tide(x) - u; return [x, WATER_Y + bed(x, z), z]; }, false);
+    geo.computeVertexNormals();
+    const P = geo.attributes.position, col = new Float32Array(P.count * 3);
+    const box = (x, z, cx, cz, hx, hz, soft) => { const d = Math.hypot(Math.max(0, Math.abs(x - cx) - hx), Math.max(0, Math.abs(z - cz) - hz)); return 1 - smooth(0, soft, d); };
+    for (let k = 0; k < P.count; k++) {
+      const x = P.getX(k), z = P.getZ(k);
+      let shade = 1 - 0.55 * smooth(1.9, 0, foot(x) - z);
+      if (Math.abs(x) < 64) {
+        for (const s of lying) { const d = Math.hypot(x - s.x, z - s.z); if (d < s.r * 1.9) shade *= 1 - 0.42 * smooth(s.r * 1.9, s.r * 0.7, d); }
+        shade *= 1 - 0.38 * box(x, z, -8, STAIR_F1_Z, 2.6, 1.1, 1.4) - 0.3 * box(x, z, -8, STAIR_F2_Z, 2.6, 1.1, 1) * smooth(-11, -6.5, x);
+        shade *= 1 - 0.4 * box(x, z, DOCK_X, (DOCK_Z0 + DOCK_Z1) / 2, DOCK_HW * 0.7, (DOCK_Z0 - DOCK_Z1) / 2, 1.0);
+        shade *= 1 - 0.5 * box(x, z, 8, -37.8, 1.2, 0.4, 1.1);
+      }
+      col[k * 3] = shade; col[k * 3 + 1] = mix(shade, shade * shade, 0.12) + 0.0; col[k * 3 + 2] = shade;
+    }
+    geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+    const mat = new THREE.MeshStandardMaterial({ roughness: 0.97, vertexColors: true });
+    mat.onBeforeCompile = shader => {
+      share(shader, ['uTime', 'uRough', 'uGrain', 'uRuffle', 'uToLight']);
+      shader.fragmentShader = shader.fragmentShader
+        .replace('#include <common>', '#include <common>\nuniform sampler2D uGrain, uRuffle;\nuniform float uTime, uRough;\nuniform vec3 uToLight;\nfloat sandWet;\n' + GROUND + SURF)
+        .replace('#include <color_fragment>', `
+          {
+            vec2 p = vSnowAt.xz;
+            float u = tide(p.x) - p.y, up = vSnowAt.y - ${num(WATER_Y)};
+            vec4 g = texture2D(uGrain, p / 6.7), f = texture2D(uGrain, p / 0.83 + 0.4);
+            // pale and dry above, dark where the waves have been, with a line of what they leave behind
+            vec3 sand = vec3(0.62, 0.49, 0.33) * (0.80 + 0.34 * g.r + 0.22 * (f.a - 0.5) + 0.12 * (f.g - 0.5));
+            sand = mix(sand, vec3(0.30, 0.27, 0.23) * (0.7 + 0.6 * f.a), smoothstep(6.6, 9.6, -u + (g.g - 0.5) * 2.2) * 0.75);
+            sandWet = 1.0 - smoothstep(0.10, 0.20, up + (g.g - 0.5) * 0.05);
+            float line = (up - 0.215 - (g.r - 0.5) * 0.06) / 0.022, left = exp(-line * line) * smoothstep(0.52, 0.72, texture2D(uGrain, p / 2.1).g);
+            sand = mix(sand, vec3(0.06, 0.05, 0.03), left * 0.75);
+            sand *= mix(vec3(1.0), vec3(0.50, 0.46, 0.44), sandWet);
+            vec3 water = surf(p.x, u, uTime, uRough);
+            float deep = water.x - up;
+            if (deep > 0.0) {
+              // seen through the water: red goes first; the sun is drawn together in soft bands
+              vec3 V = normalize(cameraPosition - vSnowAt);
+              vec2 q = p * 0.27 + texture2D(uRuffle, p / 5.0 + uTime * 0.013).ba * 0.16;
+              float bands = min(texture2D(uGrain, q + uTime * vec2(0.011, 0.007)).b, texture2D(uGrain, q * 1.13 - uTime * vec2(0.008, 0.012) + 0.37).b);
+              sand *= 1.0 + (bands * bands * 1.5 - 0.24) * smoothstep(0.02, 0.35, deep) * (1.0 - smoothstep(0.5, 3.2, deep)) * clamp(uToLight.y * 1.6, 0.0, 1.0);
+              sand *= exp(-deep * (1.0 + 1.0 / max(V.y, 0.2)) * vec3(0.52, 0.105, 0.085));
+            }
+            diffuseColor.rgb = sand;
+          }
+          #include <color_fragment>`)
+        .replace('#include <roughnessmap_fragment>', '#include <roughnessmap_fragment>\n  roughnessFactor = mix(roughnessFactor, 0.42, sandWet);')
+        .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
+          {
+            // ripples the wind has drawn, and trodden places
+            vec2 s = (texture2D(uRuffle, vec2(vSnowAt.x / 5.1, vSnowAt.z / 1.7)).ba - 0.5) * 1.1 + (texture2D(uRuffle, vSnowAt.xz / 1.3).rg - 0.5) * 0.7;
+            normal = normalize(normal + (viewMatrix * vec4(s.x, 0.0, s.y, 0.0)).xyz * (1.0 - 0.8 * sandWet) * (1.0 - smoothstep(6.0, 45.0, length(vViewPosition))));
+          }`);
+    };
+    mat.customProgramCacheKey = () => 'sand';
+    snowCap.dust(mat, `smoothstep(${num(WATER_Y + 0.2)}, ${num(WATER_Y + 0.29)}, vSnowAt.y)`);
+    const beach = new THREE.Mesh(geo, mat);
+    beach.name = 'beach'; beach.raycast = () => {};
+    group.add(beach);
+  }
+
+  // ==========================================================
+  // THE SEA
+  // ==========================================================
+  // what stands in the water near the dock: how close, 0..1 within 2.5 m, on a small map
+  const MAP = { x: -32, z: -72, w: 64, d: 34 };
+  {
+    const W = 256, H = 136, data = new Uint8Array(W * H * 4), posts = [];
+    for (let z = DOCK_Z0 - 0.5; z >= DOCK_Z1; z -= 1.85) for (const s of [-1, 1]) posts.push([DOCK_X + s * (DOCK_HW + 0.06), z, 0.11]);
+    for (const s of lying) if (tide(s.x) - s.z > -1) posts.push([s.x, s.z, s.r * 0.72]);
+    posts.push([stack[0], stack[1], 3.6], [stack[0] + 3.1, stack[1] + 1.4, 2.2]);
+    for (let j = 0; j < H; j++) for (let i = 0; i < W; i++) {
+      const x = MAP.x + (i + 0.5) / W * MAP.w, z = MAP.z + (j + 0.5) / H * MAP.d;
+      let near = 0; for (const [px, pz, r] of posts) near = Math.max(near, 1 - Math.max(0, Math.hypot(x - px, z - pz) - r) / 2.5);
+      const edge = Math.min(1, Math.min(i, W - 1 - i, j, H - 1 - j) / 6);
+      data[(j * W + i) * 4] = near * edge * 255; data[(j * W + i) * 4 + 3] = 255;
+    }
+    const tex = U.uNear.value = new THREE.DataTexture(data, W, H, THREE.RGBAFormat);
+    tex.magFilter = tex.minFilter = THREE.LinearFilter; tex.needsUpdate = true;
+  }
+  const swellGLSL = SWELL.map(([kx, kz, w, a, p]) => `{ float q = ${num(kx)} * p.x + ${num(kz)} * p.y - t * ${num(w)} + ${num(p)}; s += vec3(${num(a)} * sin(q), -${num(a)} * cos(q) * vec2(${num(kx)}, ${num(kz)})); }`).join('\n      ');
+  const seaMat = new THREE.ShaderMaterial({
+    uniforms: U, transparent: true, blending: THREE.CustomBlending, blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcAlphaFactor, blendEquation: THREE.AddEquation,
+    defines: LITE ? { LITE: 1 } : {},
+    vertexShader: `
+      uniform float uTime, uRough;
+      varying vec3 vWorld;
+      ${GROUND}
+      ${SURF}
+      vec3 swell(vec2 p, float t) { vec3 s = vec3(0.0);
+      ${swellGLSL}
+      return s; }
+      void main() {
+        vec3 w = (modelMatrix * vec4(position, 1.0)).xyz;
+        float u = tide(w.x) - w.z;
+        w.y += (surf(w.x, u, uTime, uRough).x + swell(w.xz, uTime).x * uRough * smoothstep(1.0, 16.0, u)) * (1.0 - smoothstep(50.0, 120.0, abs(w.x))) * (1.0 - smoothstep(50.0, 110.0, u));
+        vWorld = w;
+        gl_Position = projectionMatrix * viewMatrix * vec4(w, 1.0);
+      }`,
+    fragmentShader: `
+      uniform sampler2D uRuffle, uGrain, uSkyMap, uPicture, uNear;
+      uniform float uTime, uRough, uSeaShown, uGlitter, uValley, uReach, uWake;
+      uniform vec3 uToLight, uSeaSun, uSeaSky, uHorizon, uZenith, uSunGlow, uWall, uLampAt, uLamp;
+      uniform vec4 uBoat;
+      uniform mat4 uProj;
+      varying vec3 vWorld;
+      ${GROUND}
+      ${SURF}
+      vec3 swell(vec2 p, float t) { vec3 s = vec3(0.0);
+      ${swellGLSL}
+      return s; }
+      // from light to what the screen shows: the meadow's film curve
+      vec3 shown(vec3 c) {
+        c *= uSeaShown;
+        float low = min(c.r, min(c.g, c.b));
+        c -= low < 0.08 ? low - 6.25 * low * low : 0.04;
+        float peak = max(c.r, max(c.g, c.b));
+        if (peak >= 0.76) { float held = 1.0 - 0.0576 / (peak - 0.52); c = mix(c * held / peak, vec3(held), 1.0 - 1.0 / (0.15 * (peak - held) + 1.0)); }
+        c = pow(max(c, vec3(0.0)), vec3(1.0 / 2.2));
+        c = mix(c, c * c * (3.0 - 2.0 * c), 0.42);
+        return clamp(mix(vec3(dot(c, vec3(0.2126, 0.7152, 0.0722))), c, 1.1), 0.0, 1.0);
+      }
+      // the sky in that direction; with the meadow, clouds and all where its picture shows that very place
+      vec3 skyAt(vec3 d) {
+        if (uValley < 0.5) {
+          float s = max(dot(d, uToLight), 0.0);
+          return mix(uHorizon, uZenith, pow(smoothstep(0.0, 0.65, d.y), 0.8)) + uSunGlow * (pow(s, 5.0) * 0.20 + pow(s, 42.0) * 0.30);
+        }
+        vec3 c = texture2D(uSkyMap, vec2(atan(d.x, -d.z) / 6.28319 + 0.5, (sqrt(clamp(d.y, 0.0, 1.0)) * 15.0 + 0.5) / 16.0)).rgb;
+        vec4 q = uProj * vec4((viewMatrix * vec4(d, 0.0)).xyz, 0.0);
+        if (q.w > 0.0) {
+          vec2 e = q.xy / q.w * 0.5 + 0.5;
+          float k = smoothstep(0.0, 0.07, e.x) * (1.0 - smoothstep(0.93, 1.0, e.x)) * (1.0 - smoothstep(0.9, 1.0, e.y)) * step(0.0, e.y);
+          if (k > 0.0) {
+            vec2 m = vec2(e.x, (1.0 - e.y) * 0.5);
+            if (texture2D(uPicture, m + vec2(0.0, 0.5)).r > 0.985) c = mix(c, texture2D(uPicture, m).rgb, k);
+          }
+        }
+        return c;
+      }
+      void main() {
+        vec2 p = vWorld.xz;
+        vec3 toEye = cameraPosition - vWorld;
+        float dist = length(toEye), t = uTime, u = tide(p.x) - p.y;
+        vec3 V = toEye / dist;
+        // how it stands and slopes
+        vec3 s = surf(p.x, u, t, uRough), w = swell(p, t) * uRough * smoothstep(1.0, 16.0, u);
+        float high = s.x + w.x, deep = high - bed(p, u);
+        if (deep < 0.002) discard;
+        vec2 sl = w.yz / (1.0 + dist * 0.006);
+        if (u < 36.0 && dist < 170.0) {
+          float hx = surf(p.x + 0.3, u, t, uRough).x, hu = surf(p.x, u + 0.18, t, uRough).x;
+          sl += clamp(vec2((s.x - hx) / 0.3, (hu - s.x) / 0.18), -0.34, 0.34) * (1.0 - smoothstep(90.0, 170.0, dist));
+        }
+        // the wind's ruffle, in patches
+        vec2 wind = vec2(0.31, 0.95);
+        float gust = texture2D(uGrain, p / 170.0 + t * wind * 0.0016).r;
+        float rough = (0.55 + 0.9 * gust) * uRough * smoothstep(0.0, 0.7, deep + 0.05);
+        vec2 r = (texture2D(uRuffle, p / 27.0 - wind * t * 0.030).ba - 0.5) * 0.34 + (texture2D(uRuffle, p / 6.1 - wind * t * 0.085 + 0.3).ba - 0.5) * 0.30;
+        #ifndef LITE
+        r += (texture2D(uRuffle, p / 3.4 - vec2(0.6, 0.8) * t * 0.13 + 0.7).rg - 0.5) * 0.34 + (texture2D(uRuffle, p / 0.97 - wind * t * 0.31).rg - 0.5) * 0.22;
+        #endif
+        sl += r * rough;
+        // round posts and rocks it laps and rings; behind the boat it spreads
+        vec2 at = (p - vec2(${num(MAP.x)}, ${num(MAP.z)})) / vec2(${num(MAP.w)}, ${num(MAP.d)});
+        float near = at.x > 0.0 && at.x < 1.0 && at.y > 0.0 && at.y < 1.0 ? texture2D(uNear, at).r : 0.0, foam = 0.0;
+        if (near > 0.01) {
+          float ring = sin(near * 26.0 + t * 3.1);
+          sl += (texture2D(uRuffle, p / 1.9 + t * 0.07).rg - 0.5) * near * near * 0.5 + ring * near * 0.035;
+          foam += smoothstep(0.80 + 0.10 * sin(t * 1.4 + p.x * 1.7 + p.y), 1.0, near) * 0.85;
+        }
+        vec2 b = p - uBoat.xy; float back = -dot(b, uBoat.zw), side = dot(b, vec2(uBoat.w, -uBoat.z));
+        float hull = length(vec2(side / 0.86, back / 1.75));
+        foam += (1.0 - smoothstep(1.0, 1.16, hull)) * (0.28 + 0.5 * uWake);
+        if (uWake > 0.01 && back > -1.8 && back < 16.0) {
+          float arm = abs(abs(side) - 0.5 - 0.30 * max(back, 0.0)), fade = uWake * exp(-max(back, 0.0) / 6.0);
+          foam += fade * ((1.0 - smoothstep(0.0, 0.34, arm)) * 0.6 + (1.0 - smoothstep(0.0, 0.75, abs(side))) * step(1.2, back) * 0.55);
+          sl += vec2(uBoat.w, -uBoat.z) * sign(side) * sin(arm * 7.0) * fade * 0.12;
+        }
+        vec3 N = normalize(vec3(sl.x, 1.0, sl.y));
+        // far off the ripples are too small to see: they blur the mirror, and tip it up
+        float far = smoothstep(14.0, 110.0, dist), blur = 0.075 * (0.55 + 0.9 * gust) * uRough;
+        float F = 0.02 + 0.98 * pow(1.0 - clamp(dot(N, V), 0.0, 1.0), 5.0);
+        F = mix(F, 0.02 + 0.98 * pow(1.0 - clamp(V.y, 0.0, 1.0), 5.0 * exp(-2.69 * blur * 1.7)) / (1.0 + 22.7 * pow(blur * 1.7, 1.5)), 0.35 + 0.65 * far);
+        vec3 R = reflect(-V, N); R.y = max(R.y, 0.012) + blur * (0.5 + 1.6 * far); R = normalize(R);
+        vec3 mirror = skyAt(R);
+        // looking back at the land it mirrors the cliff
+        if (R.z > 0.02) {
+          float way = (${num(WALL - 1)} - p.y) / R.z, y = R.y * way + ${num(WATER_Y)};
+          vec2 q = vec2(p.x + R.x * way, y);
+          vec3 wall = uWall * (0.55 + 0.9 * texture2D(uGrain, vec2(q.x / 21.0, q.y / 7.0)).r) * mix(vec3(1.05, 1.0, 0.92), vec3(1.0), smoothstep(-11.6, -11.0, y));
+          mirror = mix(mirror, wall, (1.0 - smoothstep(-0.5, 0.1, y + (gust - 0.5))) * step(0.0, way));
+        }
+        // the water itself: what light comes back up out of it
+        float way = deep / max(V.y, 0.16), thick = 1.0 - exp(-way * 0.26);
+        vec3 lit = uSeaSky * 0.62 + uSeaSun * 0.42 * max(uToLight.y, 0.0);
+        vec3 body = mix(vec3(0.022, 0.155, 0.148), vec3(0.010, 0.070, 0.112), smoothstep(1.0, 9.0, deep)) * lit;
+        // (light comes through a wave as it rears)
+        body += vec3(0.020, 0.150, 0.120) * lit * smoothstep(0.10, 0.30, s.x) * smoothstep(0.5, 3.0, u);
+        body = shown(body);
+        vec3 c = mirror * F + body * (1.0 - F) * thick;
+        float al = F + (1.0 - F) * thick;
+        // the sun, the moon and the dock's lamp on the ripples
+        vec3 H = normalize(uToLight + V);
+        float nh = clamp(dot(normalize(vec3(sl.x * (1.0 - far * 0.6), 1.0, sl.y * (1.0 - far * 0.6))), H), 0.05, 1.0), v2 = mix(0.0016, 0.020, far) * (0.6 + 0.8 * gust), tan2 = (1.0 - nh * nh) / (nh * nh);
+        float glint = exp(-tan2 / v2) / (v2 * nh * nh * nh * nh) * (0.02 + 0.98 * pow(1.0 - clamp(dot(uToLight, H), 0.0, 1.0), 5.0)) / max(V.y, 0.12) * 0.10;
+        float dance = texture2D(uGrain, p / 1.7 + t * vec2(0.05, 0.09)).a * texture2D(uGrain, p / 2.3 - t * vec2(0.07, 0.03)).a;
+        glint *= mix(1.0, smoothstep(0.30, 0.62, dance) * 4.5, smoothstep(6.0, 40.0, dist) * (1.0 - smoothstep(200.0, 900.0, dist)) * 0.8);
+        vec3 sparkle = 1.0 - exp(-uGlitter * uSeaSun * uSeaShown * glint);
+        vec3 toLamp = uLampAt - vWorld; float lampD = length(toLamp), spl = max(dot(reflect(-V, N), toLamp / lampD), 0.0);
+        sparkle += uLamp * (pow(spl, 160.0) * 1.6 + pow(spl, 18.0) * 0.16) / (1.0 + lampD * lampD * 0.03);
+        c += sparkle * (1.0 - c); al = min(1.0, al + max(sparkle.r, sparkle.b));
+        // foam: thick at the breaking crest, lace behind it, a thin line where the water ends
+        float edge = (1.0 - smoothstep(0.012, 0.075, deep)) * smoothstep(0.002, 0.012, deep);
+        foam += s.y * 1.05 + s.z * 0.62 + edge * 0.75 + (1.0 - smoothstep(0.05, 0.32, deep)) * 0.22;
+        float caps = smoothstep(1.25, 2.0, uRough) * smoothstep(0.62, 0.86, texture2D(uGrain, p * vec2(0.021, 0.055) - wind * t * 0.02).g) * smoothstep(8.0, 30.0, u);
+        foam += caps * 0.9;
+        if (foam > 0.02) {
+          vec2 q = p + sl * 0.4 + vec2(0.0, sin(t * 0.98 + p.x * 0.07) * 0.35);
+          float lace = 0.60 * texture2D(uGrain, q / 3.9).b + 0.40 * texture2D(uGrain, q / 1.35 + 0.31).b, bits = texture2D(uGrain, q / 5.7 + 0.13).g;
+          lace = mix(lace * 0.72 + bits * 0.38, 0.55, smoothstep(30.0, 110.0, dist));
+          float k = smoothstep(1.02 - foam, 1.24 - foam * 0.72, lace) * min(1.0, foam * 2.2);
+          vec3 white = shown(vec3(0.82, 0.85, 0.86) * (mix(vec3(dot(uSeaSky, vec3(0.25, 0.6, 0.15))), uSeaSky, 0.18) * 1.15 + uSeaSun * 0.75 * max(dot(N, uToLight), 0.12)));
+          c = mix(c, white, k * 0.94); al = mix(al, 1.0, k * 0.94);
+        }
+        // it thins out to nothing at the very edge, and melts into the air far off
+        float there = smoothstep(0.002, 0.03, deep);
+        c *= there; al *= there;
+        float air = uValley > 0.5 ? 1.0 - exp(-pow(dist / 2300.0, 1.3)) : smoothstep(70.0, uReach, dist) * 0.92;
+        vec3 off = uValley > 0.5 ? skyAt(normalize(vec3(-V.x, 0.012, -V.z))) : uHorizon;
+        c = mix(c, off, air); al = mix(al, 1.0, air);
+        gl_FragColor = vec4(c, al);
+      }`,
+  });
+  const sea = new THREE.Mesh(new THREE.BufferGeometry(), seaMat);
+  sea.name = 'sea'; sea.renderOrder = -2; sea.frustumCulled = false; sea.raycast = () => {};
+  group.add(sea);
+  // the sea out to `reach` m (the meadow's horizon is farther off than the old one)
+  function extend(reach) {
+    const S = LITE ? 1.1 : 0.55, across = bothWays(axis(0, LITE ? 30 : 46, S, reach, 1.13)), out = axis(-3.6, 14, S * 0.55, reach, 1.11);
+    sea.geometry.dispose();
+    sea.geometry = sheet(across, out, (x, u) => [x, WATER_Y, tide(x) - u], false);
+    U.uReach.value = Math.min(reach, 640);
+  }
+  const NEAR = 600;
+  extend(NEAR);
+
+  // ==========================================================
+  // TIMBER — the stairs, the top deck and the dock, in weathered wood
+  // ==========================================================
+  const timberMat = new THREE.MeshStandardMaterial({ map: logAtlas, vertexColors: true, roughness: 0.92 });
+  snowCap.dust(timberMat);
+  {
+    const kit = cabinKit(), BOARD = [0x978069, 0x82705c, 0xa79179, 0x746453, 0x8f7d68, 0x9c8a72], BEAM = [0x6f5a45, 0x66533f, 0x77614b], RAIL = 0x8a735a, WET = 0x3a3428, IRON = 0x2c2a28, ROPE = 0xc2ab80;
+    const board = (w, h, d, along, tone, x, y, z, rx = 0, ry = 0, rz = 0) => kit.add(grainUV(LITE ? new THREE.BoxGeometry(w, h, d) : rbox(w, h, d, Math.min(w, h, d) * 0.22, 1), along), tone, x, y, z, rx, ry, rz);
+    const v = new THREE.Vector3(), w = new THREE.Vector3(), m = new THREE.Matrix4(), up = new THREE.Vector3(0, 1, 0), q = new THREE.Quaternion();
+    // a squared or round timber from a to b
+    const beam = (a, b, thick, tone, round = false, deepth = thick) => {
+      v.fromArray(a); w.fromArray(b).sub(v); const len = w.length();
+      const side = Math.abs(w.y) > len * 0.95 ? new THREE.Vector3(1, 0, 0) : new THREE.Vector3().crossVectors(w, up).normalize(), y = w.clone().divideScalar(len), x = side.sub(y.clone().multiplyScalar(side.dot(y))).normalize(), z = new THREE.Vector3().crossVectors(x, y);
+      m.makeBasis(x, y, z).setPosition(v.addScaledVector(w, 0.5));
+      kit.addMatrix(round ? grainUV(rcyl(thick, len, 0.02, LITE ? 7 : 10, 1), 'y') : grainUV(LITE || thick < 0.045 ? new THREE.BoxGeometry(thick, len, deepth) : rbox(thick, len, deepth, 0.012, 1), 'y'), tone, m);
+    };
+    const sandAt = (x, z) => WATER_Y + bed(x, z), pick = a => a[rnd() * a.length | 0];
+
+    // --- a flight of stairs along x at depth z, from (x0, y0) down to (x1, y1) ---
+    const W = STAIR_FW;
+    function flight(z, x0, y0, x1, y1, rails) {
+      const N = 20, run = x1 - x0, fall = y1 - y0, L = Math.hypot(run, fall), dir = Math.sign(run);
+      for (let i = 0; i < N; i++) {
+        const f = (i + 0.5) / N;
+        board(Math.abs(run) / N + 0.07, 0.055, W - 0.04, 'z', pick(BOARD), x0 + run * f, y0 + fall * f + 0.045 + (rnd() - 0.5) * 0.006, z, 0, (rnd() - 0.5) * 0.012);
+      }
+      const at = (f, lift) => [x0 + run * f, y0 + fall * f + lift];
+      const slope = (zz, lift, thick, high, tone, a = 0, b = 1) => beam([...at(a, lift), zz], [...at(b, lift), zz], thick, tone, false, high);
+      for (const s of [-1, 1]) {              // the strings the treads sit in
+        const zz = z + s * (W / 2 - 0.05);
+        const [ax, ay] = at(-0.012, -0.08), [bx, by] = at(1.012, -0.08);
+        beam([ax, ay, zz], [bx, by, zz], 0.07, BEAM[0], false, 0.30);
+      }
+      for (const s of rails) {
+        const zz = z + s * (W / 2 + 0.02), n = 6;
+        for (let k = 0; k <= n; k++) { const [px, py] = at(k / n, 0); beam([px, py - 0.22, zz], [px, py + 1.0, zz], 0.085, BEAM[1]); }
+        slope(zz, 1.02, 0.10, 0.06, RAIL, -0.01, 1.01); slope(zz, 0.55, 0.05, 0.075, RAIL);
+      }
+      // held up by posts with a cross brace between each pair
+      for (const f of [0.3, 0.72]) {
+        const [px, py] = at(f, -0.2), a = z - W / 2 + 0.1, b = z + W / 2 - 0.12, g = sandAt(px, z) - 0.4;
+        if (py - g < 0.9) continue;
+        for (const zz of [a, b]) beam([px, g, zz], [px, py, zz], 0.095, BEAM[2], true);
+        beam([px, py - 0.1, a - 0.12], [px, py - 0.1, b + 0.12], 0.11, BEAM[0]);
+        for (let y = py - 0.5; y > g + 1.6; y -= 2.6) { const lo = Math.max(g + 0.5, y - 2.3); beam([px + 0.07, lo, a], [px + 0.07, y, b], 0.05, BEAM[1], false, 0.10); beam([px - 0.07, y, a], [px - 0.07, lo, b], 0.05, BEAM[1], false, 0.10); }
       }
     }
-    // a mooring cleat by the boat with a coil of rope beside it
-    const ropeMat = matStandard(0xc9b48a, 0.95);
-    const coil = new THREE.Mesh(new THREE.TorusGeometry(0.13, 0.026, 6, 18), ropeMat);
-    coil.rotation.x = Math.PI / 2; coil.position.set(DOCK_X - DOCK_HW + 0.32, DOCK_Y + 0.085, -42.1);
-    const coil2 = new THREE.Mesh(new THREE.TorusGeometry(0.085, 0.024, 6, 16), ropeMat);
-    coil2.rotation.x = Math.PI / 2; coil2.position.set(DOCK_X - DOCK_HW + 0.33, DOCK_Y + 0.13, -42.08);
-    const cleat = new THREE.Mesh(capsule(0.03, 0.22, 3, 8), beamMat);
-    cleat.rotation.x = Math.PI / 2; cleat.position.set(DOCK_X - DOCK_HW + 0.18, DOCK_Y + 0.1, -42.75);
-    for (const m of [coil, coil2, cleat]) outsideGroup.add(m);
-    makeLamp(DOCK_X + DOCK_HW - 0.2, DOCK_Y, DOCK_Z1 + 0.4, 1.5);   // lamp at the end of the dock
+    flight(STAIR_F1_Z, STAIR_XR, 0, STAIR_XL, STAIR_Y_MID, [-1]);
+    flight(STAIR_F2_Z, STAIR_XL, STAIR_Y_MID, STAIR_XR, STAIR_Y_BOT, [-1, 1]);
+    const railing = (pts, y, posts = 1.15, rungs = true) => {
+      for (let i = 0; i + 1 < pts.length; i++) {
+        const [ax, az] = pts[i], [bx, bz] = pts[i + 1], len = Math.hypot(bx - ax, bz - az), n = Math.max(1, Math.round(len / posts));
+        for (let k = i ? 1 : 0; k <= n; k++) { const f = k / n; beam([mix(ax, bx, f), y - 0.3, mix(az, bz, f)], [mix(ax, bx, f), y + 1.03, mix(az, bz, f)], 0.095, BEAM[1]); }
+        beam([ax, y + 1.04, az], [bx, y + 1.04, bz], 0.12, RAIL, false, 0.055); beam([ax, y + 0.18, az], [bx, y + 0.18, bz], 0.05, RAIL, false, 0.075);
+        if (rungs) for (let k = 1, c = Math.round(len / 0.17); k < c; k++) { const f = k / c; beam([mix(ax, bx, f), y + 0.18, mix(az, bz, f)], [mix(ax, bx, f), y + 1.02, mix(az, bz, f)], 0.032, RAIL); }
+      }
+    };
+    // --- the landing between them ---
+    {
+      const x1 = STAIR_XL + 0.02, x0 = STAIR_XL - W - 0.1, z0 = STAIR_F2_Z - W / 2 - 0.12, z1 = STAIR_F1_Z + W / 2, y = STAIR_Y_MID;
+      for (let z = z0 + 0.1; z < z1; z += 0.205) board(x1 - x0, 0.055, 0.19, 'x', pick(BOARD), (x0 + x1) / 2 + (rnd() - 0.5) * 0.03, y + 0.045, z);
+      for (const z of [z0 + 0.1, (z0 + z1) / 2, z1 - 0.1]) beam([x0 + 0.02, y - 0.1, z], [x1 - 0.02, y - 0.1, z], 0.10, BEAM[0], false, 0.20);
+      for (const x of [x0 + 0.05, x1 - 0.06]) beam([x, y - 0.1, z0], [x, y - 0.1, z1], 0.09, BEAM[0], false, 0.20);
+      const legs = [[x0 + 0.14, z0 + 0.16], [x1 - 0.18, z0 + 0.16], [x0 + 0.14, z1 - 0.2], [x1 - 0.18, z1 - 0.2], [x0 + 0.14, (z0 + z1) / 2]];
+      for (const [x, z] of legs) beam([x, sandAt(x, z) - 0.4, z], [x, y - 0.18, z], 0.115, BEAM[2], true);
+      const [a, b, c] = legs, g = sandAt(a[0], a[1]);
+      for (const [p, r] of [[a, b], [a, c]]) { beam([p[0], g + 0.6, p[1]], [r[0], y - 0.5, r[1]], 0.055, BEAM[1], false, 0.12); beam([p[0], y - 0.5, p[1]], [r[0], g + 0.6, r[1]], 0.055, BEAM[1], false, 0.12); }
+      railing([[x1 - 0.02, z0 + 0.03], [x0 + 0.03, z0 + 0.03], [x0 + 0.03, z1 - 0.03], [x1 - 0.02, z1 - 0.03]], y + 0.07);
+    }
+    // --- the deck at the top, out over the edge ---
+    {
+      const x0 = STAIR_DECK_X0, x1 = STAIR_DECK_X1, z0 = STAIR_DECK_Z0, z1 = STAIR_DECK_Z1;
+      for (let z = z0 + 0.1; z < z1; z += 0.202) board(x1 - x0 + 0.04, 0.055, 0.188, 'x', pick(BOARD), (x0 + x1) / 2 + (rnd() - 0.5) * 0.04, 0.033, z);
+      for (const x of [x0 + 0.08, (x0 + x1) / 2, x1 - 0.08]) {
+        beam([x, -0.12, z0 + 0.02], [x, -0.12, -30.1], 0.10, BEAM[0], false, 0.22);
+        beam([x, -0.24, z0 + 0.35], [x, -2.7, WALL + 0.2], 0.11, BEAM[2], false, 0.13);          // knees against the rock
+      }
+      beam([x0, -0.12, z0 + 0.05], [x1, -0.12, z0 + 0.05], 0.10, BEAM[0], false, 0.22);
+      railing([[x0 + 0.04, z0 + 0.06], [x1 - 0.05, z0 + 0.06], [x1 - 0.05, -28.7]], 0.05);
+      railing([[x0 + 0.04, STAIR_F1_Z + W / 2 + 0.12], [x0 + 0.04, -28.7]], 0.05);
+    }
+
+    // --- the dock, and the ramp up to it from the sand ---
+    const D = DOCK_Y, L0 = DOCK_Z0, L1 = DOCK_Z1, HW = DOCK_HW;
+    for (let z = L0 - 0.1; z > L1; z -= 0.215) board(HW * 2 + (rnd() - 0.5) * 0.07, 0.055, 0.2, 'x', pick(BOARD), DOCK_X + (rnd() - 0.5) * 0.04, D + 0.032 + (rnd() - 0.5) * 0.008, z, 0, (rnd() - 0.5) * 0.02);
+    for (const s of [-0.86, 0, 0.86]) beam([DOCK_X + s * HW, D - 0.09, L0], [DOCK_X + s * HW, D - 0.09, L1], 0.11, BEAM[0], false, 0.17);
+    let i = 0;
+    for (let z = L0 - 0.5; z >= L1; z -= 1.85, i++) {
+      const a = DOCK_X - HW - 0.06, b = DOCK_X + HW + 0.06;
+      beam([a - 0.1, D - 0.22, z + 0.12], [b + 0.1, D - 0.22, z + 0.12], 0.10, BEAM[1], false, 0.16);
+      for (const x of [a, b]) {
+        const g = sandAt(x, z) - 0.5, top = D + (i % 2 || z - 1.85 < L1 ? 0.62 : 0.2) + rnd() * 0.08, lean = (rnd() - 0.5) * 0.05, line = WATER_Y + 0.22;
+        beam([x + lean, g, z], [x, line, z], 0.118, WET, true); beam([x, line - 0.03, z], [x, top, z], 0.112, pick(BEAM), true);
+        kit.add(grainUV(rcyl(0.128, 0.035, 0.012, 10, 1), 'x'), BEAM[1], x, top, z);
+        if (top > D + 0.4) for (let k = 0; k < 4; k++) kit.add(new THREE.TorusGeometry(0.12, 0.016, 5, LITE ? 8 : 14), ROPE, x, top - 0.16 - k * 0.032, z, Math.PI / 2 + 0.05 * (k % 2));
+      }
+      if (i % 2 === 0) { beam([a, WATER_Y + 0.05, z - 0.09], [b, D - 0.25, z - 0.09], 0.05, WET, false, 0.11); beam([a, D - 0.25, z + 0.02], [b, WATER_Y + 0.05, z + 0.02], 0.05, WET, false, 0.11); }
+    }
+    {
+      const z0 = RAMP_Z, y0 = sandAt(DOCK_X, z0) + 0.02, tilt = Math.atan2(D - y0, z0 - L0), len = Math.hypot(D - y0, z0 - L0);
+      for (let k = 0, n = Math.round(len / 0.215); k < n; k++) { const f = (k + 0.5) / n; board(RAMP_HW * 2, 0.05, 0.2, 'x', pick(BOARD), DOCK_X + (rnd() - 0.5) * 0.04, mix(y0, D, f) + 0.03, mix(z0, L0, f), tilt); }
+      for (const s of [-1, 1]) beam([DOCK_X + s * (RAMP_HW - 0.12), y0 - 0.1, z0], [DOCK_X + s * (RAMP_HW - 0.12), D - 0.08, L0], 0.09, BEAM[0], false, 0.15);
+    }
+    // a ladder at the end, cleats, a coil of rope, a crate
+    for (const s of [-1, 1]) beam([DOCK_X - 0.45 + s * 0.2, WATER_Y - 0.6, L1 - 0.05], [DOCK_X - 0.45 + s * 0.2, D + 0.45, L1 - 0.05], 0.05, BEAM[1]);
+    for (let y = WATER_Y - 0.35; y < D; y += 0.27) beam([DOCK_X - 0.65, y, L1 - 0.05], [DOCK_X - 0.25, y, L1 - 0.05], 0.04, y < WATER_Y + 0.2 ? WET : RAIL);
+    for (const z of [MOOR.z + 1.5, MOOR.z - 1.2]) {
+      const x = DOCK_X - HW + 0.14;
+      kit.add(rbox(0.07, 0.06, 0.16, 0.015, 1), IRON, x, D + 0.085, z); kit.add(capsule(0.022, 0.24, 3, 7), IRON, x, D + 0.125, z, Math.PI / 2);
+      for (let k = 0; k < 3; k++) kit.add(new THREE.TorusGeometry(0.075, 0.013, 5, 12), ROPE, x, D + 0.10 + k * 0.012, z + (k - 1) * 0.012, Math.PI / 2, 0, 0.5 * k, 1, 1.4);
+    }
+    for (let k = 0; k < 7; k++) kit.add(new THREE.TorusGeometry(0.2 - k % 4 * 0.034, 0.017, 5, 18), ROPE, DOCK_X - HW + 0.42 + rnd() * 0.02, D + 0.078 + (k >> 2) * 0.03, MOOR.z + 0.35 + rnd() * 0.02, Math.PI / 2);
+    {
+      const cx = DOCK_X + HW - 0.42, cz = L1 + 1.55, turn = 0.22, cos = Math.cos(turn), sin = Math.sin(turn);
+      const part = (w2, h2, d2, along, x, y, z) => board(w2, h2, d2, along, pick(BOARD), cx + x * cos + z * sin, D + 0.06 + y, cz - x * sin + z * cos, 0, turn);
+      for (let k = 0; k < 3; k++) for (const s of [-1, 1]) { part(0.56, 0.095, 0.02, 'x', 0, 0.06 + k * 0.115, s * 0.19); part(0.02, 0.095, 0.38, 'z', s * 0.28, 0.06 + k * 0.115, 0); }
+      for (const a of [-1, 1]) for (const s of [-1, 1]) part(0.035, 0.36, 0.035, 'y', a * 0.255, 0.18, s * 0.165);
+      part(0.54, 0.02, 0.36, 'x', 0, 0.02, 0);
+      for (let k = 0; k < 5; k++) kit.add(new THREE.TorusGeometry(0.09 + rnd() * 0.05, 0.014, 5, 12), ROPE, cx + (rnd() - 0.5) * 0.24, D + 0.12 + k * 0.03, cz + (rnd() - 0.5) * 0.1, Math.PI / 2 + (rnd() - 0.5) * 0.5, rnd());
+    }
+    // wood the sea has brought: three bleached trunks along the high-water line
+    for (const [x, s, ry, len, r] of [[-22, 3.2, 0.25, 3.4, 0.15], [20.5, 4.1, -0.35, 4.2, 0.18], [3.2, 5.4, 0.7, 2.2, 0.1]]) {
+      const z = tide(x) + s, a = [x - Math.cos(ry) * len / 2, 0, z - Math.sin(ry) * len / 2], b = [x + Math.cos(ry) * len / 2, 0, z + Math.sin(ry) * len / 2];
+      const mid = [x + Math.sin(ry) * 0.12, WATER_Y + bed(x, z) + r * 0.8, z - Math.cos(ry) * 0.12]; a[1] = sandAt(a[0], a[2]) + r * 0.6; b[1] = sandAt(b[0], b[2]) + r * 1.5;
+      beam(a, mid, r, 0xb3a893, true); beam(mid, b, r * 0.8, 0xada28e, true); beam([mid[0], mid[1], mid[2]], [mid[0] + 0.5 * Math.sin(ry + 1), mid[1] + 0.42, mid[2] + 0.4], r * 0.35, 0xa89d88, true);
+    }
+    const timber = kit.build(timberMat, { cast: true, receive: false });
+    timber.name = 'timber'; timber.raycast = () => {};
+    group.add(timber);
+  }
+  // a lamp on the rail at the head of the stairs, and one at the end of the dock
+  makeLamp(STAIR_DECK_X1 - 0.24, 0.05, STAIR_DECK_Z0 + 0.26, 1.7);
+  makeLamp(DOCK_X + DOCK_HW - 0.2, DOCK_Y + 0.05, DOCK_Z1 + 0.35, 1.5);
+  U.uLampAt.value.set(DOCK_X + DOCK_HW - 0.2, DOCK_Y + 1.7, DOCK_Z1 + 0.35);
+
+  // ==========================================================
+  // THE ROWBOATS — one at the dock (it can be rowed), one drawn up on the sand
+  // ==========================================================
+  // (`cover`: an invisible lid that keeps the sea from being drawn inside it)
+  {
+    const boat = new THREE.Group(), hull = makeRowboat({ len: 3.6, beam: 1.6, depth: 0.8, bowRise: 0.2, sternRise: 0.08, transom: 0.6, cover: true, sole: 0.26,
+      hullCol: 0x7a4a28, hullCol2: 0x83512e, innerCol: 0x9a6a3a, trimCol: 0x553a22, seatCol: 0xad7f4c });
+    hull.position.y = -0.06;
+    boat.add(hull);
+    boat.position.set(MOOR.x, WATER_Y, MOOR.z);
+    boat.userData.model = 'rowboat';           // see MODELS
+    outsideGroup.add(boat);
+    boatObj = boat;
+
+    const dry = new THREE.Group();
+    dry.add(makeRowboat({ len: 3.9, beam: 1.6, depth: 0.55, bowRise: 0.2, sternRise: 0.08, transom: 0.55, sole: 0.2,
+      hullCol: 0x6e4a2c, hullCol2: 0x77512f, innerCol: 0x402818, trimCol: 0x4a3018, seatCol: 0x8a6a45 }));
+    dry.position.set(8, WATER_Y + bed(8, -37.8) - 0.05, -37.8);
+    dry.rotation.set(0.03, -0.55 + Math.PI / 2, 0.17);      // bow toward the cliff, leaning on its side
+    dry.userData.model = 'rowboat'; dry.userData.noBake = true;
+    group.add(dry);
+    shoreBoat = dry;
+  }
+  // the detailed boat, once it's here: with oars, and a lid of its own if it floats
+  function outfit(boat, mesh, afloat) {
+    const wood = new THREE.MeshStandardMaterial({ color: 0x9c7446, roughness: 0.8 }), P = mesh.geometry.attributes.position;
+    snowCap.dust(wood);
+    for (const s of [-1, 1]) {                 // resting on the two benches, blades over the bow
+      const oar = new THREE.Group(), add = (geo, z, turn) => { const o = new THREE.Mesh(geo, wood); o.position.z = z; if (turn) o.rotation.x = Math.PI / 2; oar.add(o); return o; };
+      add(capsule(0.021, 1.75, 3, 8), -0.1, true); add(capsule(0.027, 0.16, 3, 8), -1.0, true);
+      add(new THREE.SphereGeometry(1, 14, 6), 1.08).scale.set(0.078, 0.014, 0.33);
+      oar.position.set(s * 0.33, 0.70, 0.12); oar.rotation.set(-0.075, -s * 0.09, s * 0.35);
+      mesh.add(oar);
+    }
+    if (!afloat) return;
+    // how wide it is at the rail, slice by slice
+    const N = 18, z0 = -1.62, z1 = 1.7, half = new Float32Array(N + 1), high = new Float32Array(N + 1);
+    for (let i = 0; i < P.count; i++) {
+      const y = P.getY(i), k = Math.round((P.getZ(i) - z0) / (z1 - z0) * N);
+      if (y > 0.55 && k >= 0 && k <= N && Math.abs(P.getX(i)) > half[k]) { half[k] = Math.abs(P.getX(i)); high[k] = y; }
+    }
+    const pos = [], idx = [];
+    for (let k = 0; k <= N; k++) {
+      const y = Math.min(high[k], 0.95) - 0.05, w = Math.max(0.01, half[k] - 0.06), z = z0 + (z1 - z0) * k / N;
+      pos.push(-w, y, z, w, y, z);
+      if (k) { const a = 2 * k - 2; idx.push(a, a + 2, a + 1, a + 1, a + 2, a + 3); }
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    geo.setIndex(idx);
+    const lid = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ colorWrite: false, side: THREE.DoubleSide }));
+    lid.renderOrder = 1; lid.raycast = () => {};
+    mesh.add(lid);
+  }
+  // its lines to the dock
+  const lines = (() => {
+    const mat = new THREE.LineBasicMaterial({ color: 0x9c8a66 }), geo = new THREE.BufferGeometry(), N = 12;
+    geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(N * 2 * 2 * 3), 3));
+    const m = new THREE.LineSegments(geo, mat); m.frustumCulled = false; m.raycast = () => {};
+    group.add(m);
+    const a = new THREE.Vector3(), P = geo.attributes.position;
+    return { mesh: m, hang() {
+      let o = 0;
+      boatObj.updateMatrixWorld();
+      for (const [bz, z] of [[1.5, MOOR.z + 1.5], [-1.45, MOOR.z - 1.2]]) {
+        a.set(0.32, 0.62, bz).applyMatrix4(boatObj.matrixWorld);
+        const cx = DOCK_X - DOCK_HW + 0.12, cy = DOCK_Y + 0.12;
+        for (let k = 0; k < N; k++) for (const f of [k / N, (k + 1) / N]) P.setXYZ(o++, mix(a.x, cx, f), mix(a.y, cy, f) - 0.22 * 4 * f * (1 - f), mix(a.z, z, f));
+      }
+      P.needsUpdate = true;
+    } };
+  })();
+
+  // ---- the stone the cliff is made of: a stand-in until its picture arrives ----
+  {
+    const data = new Uint8Array(64 * 64 * 4), r = mulberry32(3);
+    for (let i = 0; i < 64 * 64; i++) { const v = 120 + r() * 40; data.set([v, v * 0.94, v * 0.86, 255], i * 4); }
+    const t = U.uRock.value = new THREE.DataTexture(data, 64, 64, THREE.RGBAFormat);
+    t.wrapS = t.wrapT = THREE.RepeatWrapping; t.magFilter = t.minFilter = THREE.LinearFilter; t.needsUpdate = true;
+  }
+  const picture = new Promise(done => new THREE.TextureLoader().load('models/rock.jpg', t => {
+    t.wrapS = t.wrapT = THREE.RepeatWrapping; t.anisotropy = MAX_ANISO;
+    U.uRock.value = t; done();
+  }, undefined, () => { console.warn('models/rock.jpg did not load'); done(); }));
+
+  // ---- its light, whenever the sky changes ----
+  const SKY = [48, 16], skyData = new Uint8Array(SKY[0] * SKY[1] * 4), hue = new THREE.Color();
+  U.uSkyMap.value = new THREE.DataTexture(skyData, ...SKY, THREE.RGBAFormat);
+  U.uSkyMap.value.wrapS = THREE.RepeatWrapping; U.uSkyMap.value.magFilter = U.uSkyMap.value.minFilter = THREE.LinearFilter;
+  let skyAt = -9, skyFrame = 0;
+  // horizon, zenith: the sky's colors; clear: 0..1; real: the meadow's light, or null
+  function light(horizon, zenith, clear, real) {
+    U.uHorizon.value.copy(horizon); U.uZenith.value.copy(zenith);
+    U.uValley.value = real ? 1 : 0;
+    const L = U.uToLight.value, sunny = skyUniforms.sunStrength.value, moony = skyUniforms.moonStrength.value;
+    if (real) {
+      const s = meadow.api.snowLight();
+      L.fromArray(real.dir);
+      U.uSeaSun.value.fromArray(s.sun).multiplyScalar(0.25 + 0.75 * clear); U.uSeaSky.value.fromArray(s.sky); U.uSeaShown.value = s.shown;
+      U.uGlitter.value = clear;
+      // the whole sky as it looks now, on a small map
+      const now = timeOfDay + skyWeather * 0.5;
+      if (Math.abs(now - skyAt) > 0.02 || (skyFrame++ % 15 === 0 && Math.abs(now - skyAt) > 0.0008)) {
+        skyAt = now;
+        for (let j = 0, o = 0; j < SKY[1]; j++) for (let i = 0; i < SKY[0]; i++, o += 4) {
+          const y = (j / (SKY[1] - 1)) ** 2, a = ((i + 0.5) / SKY[0] - 0.5) * 6.28319, flat = Math.sqrt(Math.max(0, 1 - y * y));
+          const c = meadow.api.skyShown(Math.sin(a) * flat, Math.max(y, 0.004), -Math.cos(a) * flat);
+          for (let k = 0; k < 3; k++) skyData[o + k] = Math.max(0, Math.min(255, Math.round(c[k] * 255)));
+          skyData[o + 3] = 255;
+        }
+        U.uSkyMap.value.needsUpdate = true;
+      }
+    } else {
+      const day = sunny > 0.01;
+      L.copy(day ? skyUniforms.sunDir.value : skyUniforms.moonDir.value); if (L.y < 0.02) L.y = 0.02;
+      hue.copy(day ? skyUniforms.sunColor.value : hue.setRGB(0.72, 0.8, 1));
+      U.uSunGlow.value.set(hue.r, hue.g, hue.b).multiplyScalar(day ? sunny : moony * 0.25);
+      hue.convertSRGBToLinear(); const k = day ? 2.6 * sunny * smooth(-0.02, 0.35, L.y) : 0.05 * moony;
+      U.uSeaSun.value.set(hue.r, hue.g, hue.b).multiplyScalar(k);
+      hue.copy(horizon).lerp(zenith, 0.55).convertSRGBToLinear();
+      U.uSeaSky.value.set(hue.r, hue.g, hue.b).multiplyScalar(1.25).addScalar(0.003); U.uSeaShown.value = 1;
+      U.uGlitter.value = day ? sunny : moony * 3;
+    }
+    // what the cliff looks like in the water
+    const facing = Math.max(0, -sunLight.position.z / Math.max(1e-3, sunLight.position.length()));
+    hue.copy(ambient.color).multiplyScalar(ambient.intensity * 0.9).add(_wallSun.copy(sunLight.color).multiplyScalar(sunLight.intensity * facing));
+    U.uWall.value.set(Math.sqrt(hue.r * 0.20), Math.sqrt(hue.g * 0.18), Math.sqrt(hue.b * 0.155));
+  }
+  const _wallSun = new THREE.Color(), ROUGH = { clear: 1, overcast: 1.15, rain: 1.45, storm: 2.1, snow: 0.9 };
+
+  // ---- every frame, t in ms ----
+  let wake = 0;
+  function frame(t) {
+    const s = t / 1000;
+    U.uTime.value = s % 3600;
+    U.uRough.value += (ROUGH[weather.target] - U.uRough.value) * easeK(0.012);
+    U.uProj.value.copy(camera.projectionMatrix);
+    U.uPicture.value = meadow.on ? meadow.picture : U.uSkyMap.value;
+    const lamp = exteriorLamps[exteriorLamps.length - 1], k = lamp.intensity * 0.9;
+    U.uLamp.value.set(lamp.color.r * k, lamp.color.g * k, lamp.color.b * k);
+    // the boat rides the waves; under way it leaves a wake
+    const b = boatObj, y = rise(b.position.x, b.position.z, U.uTime.value);
+    const going = FP.inBoat ? Math.min(1, FP.velocity.length() / 3) : 0;
+    wake += (going - wake) * easeK(0.04);
+    if (!FP.inBoat) b.position.y = WATER_Y + y * 0.8;
+    const fx = Math.sin(b.rotation.y), fz = Math.cos(b.rotation.y), T = U.uTime.value;
+    const ahead = rise(b.position.x + fx, b.position.z + fz, T) - rise(b.position.x - fx, b.position.z - fz, T), across = rise(b.position.x + fz * 0.6, b.position.z - fx * 0.6, T) - rise(b.position.x - fz * 0.6, b.position.z + fx * 0.6, T);
+    b.rotation.order = 'YXZ'; b.rotation.x = -ahead * 0.35; b.rotation.z = across * 0.45 + 0.012 * Math.sin(s * 1.3);
+    U.uBoat.value.set(b.position.x, b.position.z, fx, fz); U.uWake.value = wake;
+    // (it's tied up only while it lies at the dock)
+    lines.mesh.visible = !FP.inBoat && Math.hypot(b.position.x - MOOR.x, b.position.z - MOOR.z) < 0.4;
+    if (lines.mesh.visible) lines.hang();
   }
 
-  // ----- ROWBOAT — moored alongside the dock (FP can board it and row) -----
-  // Its keel sits a little under the waterline so the hull floats IN the water,
-  // and the gunwales ride high enough to stay above the surf foam (0.6 m up)
-  // even in the troughs of the rowing bob (±0.17 m), where its foam cover works.
-  // The floor is raised clear of the water through the bob too (the ocean
-  // would otherwise show through the bottom of the boat).
-  const boat = new THREE.Group();
-  const hull = makeRowboat({ len: 3.6, beam: 1.3, depth: 0.8, bowRise: 0.2, sternRise: 0.08, transom: 0.6, cover: true, sole: 0.26,
-    hullCol: 0x7a4a28, hullCol2: 0x83512e, innerCol: 0x9a6a3a, trimCol: 0x553a22, seatCol: 0xad7f4c });
-  hull.position.y = -0.06;
-  boat.add(hull);
-  boat.position.set(DOCK_X - 1.9, WATER_Y, (DOCK_Z0 + DOCK_Z1) / 2);   // moored alongside the dock
-  boat.castShadow = true;
-  outsideGroup.add(boat);
-  boatObj = boat;
-}
-
-// ----- WAVE FOAM — four layered ribbons that all ride the SAME wave shape,
-// stepped from shore outward. Color graduates from white at the surf line
-// out to the ocean's own blue at the back, so the water reads as washing up
-// onto the sand rather than a stripe of tape over the ocean.
-const foamRibbons = [];
-{
-  // ordered from shore (front) to deep water (back). amp scales the wave
-  // height so closer-to-shore layers undulate more (waves "build" at shore)
-  // and the back layer barely ripples — it's nearly the open ocean.
-  const layers = [
-    { z: BEACH_FAR_Z + 0.6, color: 0xf6fafc, op: 0.90, amp: 1.20 }, // bright foam
-    { z: BEACH_FAR_Z - 0.6, color: 0xc4dde6, op: 0.78, amp: 1.05 }, // soft foam
-    { z: BEACH_FAR_Z - 1.9, color: 0x7fa6bc, op: 0.65, amp: 0.85 }, // teal
-    { z: BEACH_FAR_Z - 3.5, color: 0x3a6a8e, op: 0.65, amp: 0.65 }, // ocean blend
-  ];
-  // foam ribbons match the extended beach so the sine wave runs all the way
-  const foamW = 1180;
-  const foamD = 2.0;
-  const segs = QUALITY.foamSegments;   // vertices are re-waved on the CPU every frame
-  for (let li = 0; li < layers.length; li++) {
-    const cfg = layers[li];
-    const geo = new THREE.PlaneGeometry(foamW, foamD, segs, 1);
-    const pos = geo.attributes.position;
-    const baseY = new Float32Array(pos.count);
-    for (let i = 0; i < pos.count; i++) baseY[i] = pos.getY(i);
-    // Lambert (not Basic) so the foam darkens at night with scene lighting
-    const mat = new THREE.MeshLambertMaterial({
-      color: cfg.color, transparent: true, opacity: cfg.op,
-      depthWrite: false                          // depthTest stays ON now —
-                                                 // foam is high enough above
-                                                 // sand that it won't z-fight,
-                                                 // and terrain should occlude
-                                                 // it correctly
-    });
-    const ribbon = new THREE.Mesh(geo, mat);
-    ribbon.rotation.x = -Math.PI / 2;
-    // sit visibly above the beach so depth precision can't let sand show through
-    ribbon.position.set(0, BEACH_Y + 0.55, cfg.z);
-    // outer (deeper) layers paint first, foam paints last
-    ribbon.renderOrder = 5 + (layers.length - li);
-    ribbon.userData = { baseY, amp: cfg.amp, baseOpacity: cfg.op };
-    outsideGroup.add(ribbon);
-    foamRibbons.push(ribbon);
+  // ---- on foot: where one can stand on the beach (or ankle-deep), and how high ----
+  function stand(x, z) {
+    x = Math.max(-30, Math.min(30, x));
+    if (Math.abs(x - DOCK_X) < RAMP_HW + 0.05 && z <= RAMP_Z && z >= DOCK_Z0) {
+      const f = (RAMP_Z - z) / (RAMP_Z - DOCK_Z0);
+      return { x, z, y: mix(WATER_Y + bed(DOCK_X, RAMP_Z), DOCK_Y, f) };
+    }
+    z = Math.max(tide(x) - 1.6, Math.min(foot(x) - 0.45, z));
+    return { x, z, y: WATER_Y + bed(x, z) };
   }
-}
-
-// ----- SEA ROCKS — one big tall rock + one smaller companion. Each has a
-// pulsing foam ring so the waves visibly break around it.
-const seaRocks = [];
-{
-  function addFoamRings(x, z, ringR, splashR) {
-    // Ring + splash use Lambert too so they darken at night with the rest of
-    // the scene. Depth test is on; renderOrder keeps them above the foam.
-    const ringGeo = new THREE.RingGeometry(ringR * 0.55, ringR, 32);
-    const ringMat = new THREE.MeshLambertMaterial({
-      color: 0xf6fafc, transparent: true, opacity: 0.55,
-      depthWrite: false, side: THREE.DoubleSide
-    });
-    const ring = new THREE.Mesh(ringGeo, ringMat);
-    ring.rotation.x = -Math.PI / 2;
-    ring.position.set(x, BEACH_Y + 0.6, z);
-    ring.renderOrder = 15;
-    ring.userData = { phase: Math.random() * Math.PI * 2 };
-    outsideGroup.add(ring);
-
-    const splashGeo = new THREE.RingGeometry(splashR * 0.4, splashR, 24);
-    const splashMat = new THREE.MeshLambertMaterial({
-      color: 0xc4dde6, transparent: true, opacity: 0.45,
-      depthWrite: false, side: THREE.DoubleSide
-    });
-    const splash = new THREE.Mesh(splashGeo, splashMat);
-    splash.rotation.x = -Math.PI / 2;
-    splash.position.set(x, BEACH_Y + 0.58, z);
-    splash.renderOrder = 14;
-    splash.userData = { phase: Math.random() * Math.PI * 2 };
-    outsideGroup.add(splash);
-
-    return { ring, splash };
+  // ---- seen from outside, the camera stays above the sand and the sea ----
+  function clear(p) {
+    if (FP.state === 'orbit' && p.z < CLIFF_EDGE_Z && Math.abs(p.x) < 600) p.y = Math.max(p.y, WATER_Y + Math.max(0, bed(p.x, Math.min(p.z, WALL))) + 0.6);
   }
 
-  // ---- BIG ROCK — tall craggy stack of icosahedrons ----
-  const bigX = -22, bigZ = BEACH_FAR_Z - 16;
-  // base (wide, partially submerged)
-  const bigBase = makeBoulder(2.4, false);
-  bigBase.position.set(bigX, BEACH_Y + 0.6, bigZ);
-  bigBase.scale.multiply(new THREE.Vector3(1.4, 1.1, 1.4));
-  bigBase.rotation.set(0.2, 0.7, -0.1);
-  bigBase.castShadow = true; bigBase.receiveShadow = true;
-  outsideGroup.add(bigBase);
-  // mid (offset a touch and rotated for jaggedness)
-  const bigMid = makeBoulder(1.9, false);
-  bigMid.position.set(bigX + 0.4, BEACH_Y + 3.0, bigZ - 0.3);
-  bigMid.scale.multiply(new THREE.Vector3(1.0, 1.4, 1.0));
-  bigMid.rotation.set(0.4, 1.6, 0.3);
-  bigMid.castShadow = true;
-  outsideGroup.add(bigMid);
-  // top (smaller, leaning) — total stack reaches y ≈ BEACH_Y + 7
-  const bigTop = makeBoulder(1.3, false);
-  bigTop.position.set(bigX - 0.3, BEACH_Y + 5.4, bigZ + 0.2);
-  bigTop.scale.multiply(new THREE.Vector3(0.95, 1.3, 0.95));
-  bigTop.rotation.set(0.6, 0.4, -0.4);
-  bigTop.castShadow = true;
-  outsideGroup.add(bigTop);
-  // jagged crown — small spike on top so the silhouette has a peak
-  const bigCrown = makeBoulder(0.7, false);
-  bigCrown.position.set(bigX, BEACH_Y + 6.7, bigZ);
-  bigCrown.scale.multiply(new THREE.Vector3(0.7, 1.5, 0.7));
-  bigCrown.castShadow = true;
-  outsideGroup.add(bigCrown);
-  const bigRings = addFoamRings(bigX, bigZ, 4.6, 3.0);
-  seaRocks.push({ ...bigRings });
-
-  // ---- SMALL ROCK — single low boulder ----
-  const smX = 26, smZ = BEACH_FAR_Z - 12;
-  const small = makeBoulder(1.0, false);
-  small.position.set(smX, BEACH_Y + 0.45, smZ);
-  small.scale.multiply(new THREE.Vector3(1.3, 0.8, 1.3));
-  small.rotation.set(0.3, 1.1, -0.2);
-  small.castShadow = true; small.receiveShadow = true;
-  outsideGroup.add(small);
-  const smallRings = addFoamRings(smX, smZ, 2.0, 1.3);
-  seaRocks.push({ ...smallRings });
-}
-
-// ----- BEACHED ROWBOAT — brown wooden rowboat at the water's edge, the same
-// lofted hull as the dock boat (curved gunwale, pointed bow, raked transom)
-{
-  // (a raised floor: the surf foam washes 0.15 m up over the sand here, and
-  // would show through a deeper inside)
-  const boat = makeRowboat({ len: 4.6, beam: 1.7, depth: 0.55, bowRise: 0.2, sternRise: 0.08, transom: 0.55, sole: 0.2,
-    hullCol: 0x6e4a2c, hullCol2: 0x77512f,   // medium brown wood
-    innerCol: 0x402818,                      // dark wet interior
-    trimCol: 0x4a3018,                       // dark gunwale rails + keel
-    seatCol: 0x8a6a45 });                    // lighter bench wood
-  // place on the sand near the water, angled like it was dragged up, leaning
-  // a little onto its side
-  boat.position.set(8, BEACH_Y + 0.4, BEACH_FAR_Z + 2.4);
-  boat.rotation.set(0.02, -0.55 + Math.PI / 2, 0.05);   // bow toward the cliff, transom to the water
-  outsideGroup.add(boat);
-}
-
+  // ---- in the boat: it goes round the dock, the rocks and the sand ----
+  const inTheWay = [[stack[0], stack[1], 5.2], [stack[0] + 3.1, stack[1] + 1.4, 3.6], [27.3, tide(27) - 11.5, 2.6], [-30, tide(-30) - 4, 1.9], [16, tide(16) - 2.5, 2], [41, tide(41) - 5.5, 2.2], [-46, tide(-46) - 6, 2.4]];
+  function row(x, z, fromX, fromZ) {
+    x = Math.max(-55, Math.min(55, x)); z = Math.max(-150, Math.min(tide(x) - 2.6, z));
+    if (Math.abs(x - DOCK_X) < DOCK_HW + 1.0 && z > DOCK_Z1 - 1.1) {
+      if (Math.abs(fromX - DOCK_X) >= DOCK_HW + 1.0) x = fromX; else z = Math.min(fromZ, DOCK_Z1 - 1.1);
+    }
+    for (const [rx, rz, r] of inTheWay) {
+      const d = Math.hypot(x - rx, z - rz);
+      if (d < r) { x = rx + (x - rx) / d * r; z = rz + (z - rz) / d * r; }
+    }
+    return [x, z];
+  }
+  const ashore = (x, z) => z > tide(x) - 3.4;
+  return { group, lay, dress, outfit, light, frame, clear, stand, rise, row, ashore, extend, picture, NEAR, uniforms: U };
+})();
 </script>
 <script type="text/x-world-part" data-label="Raising the mountains" data-weight="21">
+const farRanges = [];      // (put away by MEADOW, which has a valley and mountains of its own)
 // ==========================================================
 // MOUNTAINS & FAR HILLS — layered ranges with aerial perspective
 // ==========================================================
@@ -4947,6 +5936,7 @@ function injectHaze(shader, range, ceiling) {
     mountains.add(mesh);
   }
   outsideGroup.add(mountains);
+  farRanges.push(mountains);
 }
 
 // TREES — layered pines and fluffy broadleaf trees
@@ -5271,20 +6261,13 @@ const forest = (() => {
 })();
 
 // ----- ROCKS / BOULDERS scattered around the yard -----
+const farRocks = [];
 function makeRock(x, z, scale) {
-  // a mossy boulder, slightly squashed for variation
-  const r = makeBoulder(scale, true);
-  // sit the rock's center a little above the terrain so its lower half is
-  // partly buried, never floating, even where the ground rolls
-  r.position.set(x, terrainHeight(x, z) + scale * 0.3, z);
-  r.scale.multiply(new THREE.Vector3(1.1 + Math.random() * 0.4, 0.6 + Math.random() * 0.3, 1.0 + Math.random() * 0.4));
-  r.rotation.set(
-    Math.random() * 0.4 - 0.2,
-    Math.random() * Math.PI * 2,
-    Math.random() * 0.4 - 0.2
-  );
-  r.castShadow = true; r.receiveShadow = true;
-  return r;
+  // a mossy boulder, slightly squashed for variation (see SHORE: lay). Its
+  // center sits a little above the terrain so its lower half is partly
+  // buried, never floating, even where the ground rolls
+  return [x, terrainHeight(x, z) + scale * 0.3, z, scale, 1.1 + Math.random() * 0.4, 0.6 + Math.random() * 0.3, 1.0 + Math.random() * 0.4,
+    Math.random() * 0.4 - 0.2, Math.random() * Math.PI * 2, Math.random() * 0.4 - 0.2];
 }
 {
   const rockPositions = [];
@@ -5319,22 +6302,15 @@ function makeRock(x, z, scale) {
     const scale = 0.4 + Math.random() * 0.9;
     rockPositions.push([x, z, scale]);
   }
-  // Chunked rock placement (same idea as trees) — spread mesh creation
-  // across frames so the first paint isn't blocked by 70 icosahedrons.
-  (function placeRocksInChunks(positions, idx, rocks) {
-    const PER_TICK = 12;
-    const end = Math.min(idx + PER_TICK, positions.length);
-    for (let i = idx; i < end; i++) {
-      const [x, z, s] = positions[i];
-      rocks.add(makeRock(x, z, s));
-    }
-    if (end < positions.length) {
-      requestAnimationFrame(() => placeRocksInChunks(positions, end, rocks));
-    } else {
-      bakeStaticMeshes(rocks);   // 70 boulders → one mesh
-      outsideGroup.add(rocks);
-    }
-  })(rockPositions, 0, new THREE.Group());
+  // (Those that stand on the old hills are kept apart: MEADOW has a slope
+  // there instead, and puts them away.)
+  const near = new THREE.Group(), far = new THREE.Group(), all = rockPositions.map(p => makeRock(...p));
+  near.userData.noBake = far.userData.noBake = true;
+  const onSlope = ([x, , z]) => Math.hypot(x, z + 3) > (z > CLIFF_EDGE_Z + 6 ? 19 : 33);
+  shore.lay('boulder', all.filter(r => !onSlope(r)), { mossy: true, parent: near, cast: true });
+  shore.lay('boulder-far', all.filter(onSlope), { mossy: true, parent: far });
+  farRocks.push(far);
+  outsideGroup.add(near, far);
 }
 
 // SUN — large sphere parked beyond the mountains. Mountain peaks (alpha-tested)
@@ -5933,7 +6909,7 @@ let campfireWetness = 0;
     meltGeo.rotateX(-Math.PI / 2);
     const MP = meltGeo.attributes.position;
     for (let i = 0; i < MP.count; i++) MP.setY(i, terrainHeight(-1.2 + MP.getX(i), -16 + MP.getZ(i)) + 0.07);
-    const melt = new THREE.Mesh(meltGeo, meltMat);
+    const melt = campMelt = new THREE.Mesh(meltGeo, meltMat);
     melt.position.set(-1.2, 0, -16);
     melt.renderOrder = 5;                   // paint after the snow blanket
     root.add(melt);
@@ -6037,22 +7013,15 @@ let campfireWetness = 0;
       tent.add(tie);
     }
   }
-  // SNOW on the tent — a thin layer over the upper walls that fades in via
-  // snowAccum (both walls in one mesh)
+  // SNOW on the tent — a thin layer over the upper walls (both in one mesh)
   {
-    const tentSnowMat = new THREE.MeshLambertMaterial({
-      color: 0xfdfdff, transparent: true, opacity: 0,
-      depthWrite: false, polygonOffset: true,
-      polygonOffsetFactor: -1, polygonOffsetUnits: -1
-    });
     const a = wall(-1, 0.025, 0.2), b = wall(1, 0.025, 0.2), n = a.attributes.position.count;
     const snowGeo = new THREE.BufferGeometry();
     snowGeo.setAttribute('position', new THREE.Float32BufferAttribute([...a.attributes.position.array, ...b.attributes.position.array], 3));
     snowGeo.setAttribute('normal', new THREE.Float32BufferAttribute([...a.attributes.normal.array, ...b.attributes.normal.array], 3));
     snowGeo.setIndex([...a.index.array, ...Array.from(b.index.array, i => i + n)]);
-    const tentSnow = new THREE.Mesh(snowGeo, tentSnowMat);
+    const tentSnow = snowCap.mesh(snowGeo);
     tent.add(tentSnow);
-    snowCaps.push(tentSnow);
   }
   // poles: an upright at each end, the ridge seam between them
   for (const ez of [-1, 1]) {
@@ -6168,8 +7137,10 @@ let campfireWetness = 0;
 // ==========================================================
 // PICKUP TRUCK — a black pickup parked next to the cabin
 // ==========================================================
+const parkedTruck = new THREE.Group();
+parkedTruck.userData.model = 'trx';
 {
-  const truck = new THREE.Group();
+  const truck = parkedTruck;
   // one material per look: black paint with a soft sheen, matte black trim,
   // bright chrome-ish trim (reads against the black), smoky glass
   const paint = matStandard(0x111114, 0.4, 0.5);
@@ -6434,32 +7405,16 @@ let campfireWetness = 0;
     }
   }
 
-  // SNOW on the horizontal surfaces — cab roof, hood, bed rails and bed
-  // floor — merged into one thin white layer that fades in via snowAccum
+  // SNOW on the horizontal surfaces — cab roof, hood, bed rails and bed floor
   {
-    const truckSnowMat = new THREE.MeshLambertMaterial({
-      color: 0xfdfdff, transparent: true, opacity: 0,
-      depthWrite: false, polygonOffset: true,
-      polygonOffsetFactor: -1, polygonOffsetUnits: -1
-    });
-    const parts = [];
-    const piece = (g, x, y, z, rx = 0) => { g.rotateX(rx); g.translate(x, y, z); parts.push(g); };
-    piece(rbox(1.6, 0.05, 0.86, 0.025, 1), 0, 1.505, 0.06);           // cab roof
-    piece(rbox(1.84, 0.045, 1.26, 0.022, 1), 0, 1.03, 1.66, 0.054);    // hood
-    for (const sx of [-1, 1]) piece(rbox(0.18, 0.035, 1.62, 0.017, 1), sx * 0.9, 1.1, -1.29);   // bed rails
-    piece(rbox(1.24, 0.05, 1.5, 0.025, 1), 0, 0.72, -1.29);            // bed floor
-    const pos = [], nor = [], idx = [];
-    for (const g of parts) {
-      const P = g.attributes.position, N = g.attributes.normal, base = pos.length / 3;
-      for (let i = 0; i < P.count; i++) { pos.push(P.getX(i), P.getY(i), P.getZ(i)); nor.push(N.getX(i), N.getY(i), N.getZ(i)); }
-      for (let i = 0; i < g.index.count; i++) idx.push(base + g.index.getX(i));
-    }
-    const snowGeo = new THREE.BufferGeometry();
-    snowGeo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
-    snowGeo.setAttribute('normal', new THREE.Float32BufferAttribute(nor, 3));
-    snowGeo.setIndex(idx);
-    const truckSnow = new THREE.Mesh(snowGeo, truckSnowMat);
-    truck.add(truckSnow); snowCaps.push(truckSnow);
+    const parts = [], m = new THREE.Matrix4();
+    const piece = (w, d, deep, x, y, z, rx = 0) => parts.push(snowCap.place(
+      snowCap.blanket(w, d, deep, { over: 0, step: 0.14, seed: 20 + parts.length }), m.makeRotationX(rx).setPosition(x, y, z)));
+    piece(1.56, 0.84, 0.13, 0, 1.48, 0.06);              // cab roof
+    piece(1.8, 1.24, 0.12, 0, 1.005, 1.66, 0.054);       // hood
+    for (const sx of [-1, 1]) piece(0.18, 1.62, 0.07, sx * 0.9, 1.08, -1.29);   // bed rails
+    piece(1.24, 1.5, 0.15, 0, 0.69, -1.29);              // bed floor
+    truck.add(snowCap.mesh(snowCap.join(parts)));
   }
 
   // park alongside the cabin's right side, oriented along Z so it looks
@@ -10273,6 +11228,270 @@ const furnishKit = (() => {
 }
 
 </script>
+<script type="text/x-world-part" data-label="Fetching the animals" data-weight="1">
+// ==========================================================
+// MODELS — detailed animals and props, from small files in /models
+// ==========================================================
+// Each was made in Tripo and slimmed by tools/bake-model.py: one mesh of a few
+// thousand triangles, a color picture and a relief one. They're fetched while
+// the world is built. The hand-built versions stay as stand-ins, so one that
+// doesn't arrive simply isn't replaced.
+// ==========================================================
+const models = (() => {
+  // A deer stands stock-still, turns its head somewhere else in one quick go,
+  // and now and then lowers it for a while. (The model looks to its right:
+  // 0.8 is straight ahead.)
+  function watchful({ neck, neck2, skull, tail }) {
+    const EACH = 4600;                          // ms from one thought to the next
+    const luck = (i, k) => { const s = Math.sin(i * 12.9898 + k * 78.233) * 43758.5453; return s - Math.floor(s); };
+    const thought = i => luck(i >> 1, 1) < 0.4 ? { down: 1, turn: 0.55 + 0.5 * luck(i, 2) } : { down: 0, turn: 1.6 * luck(i, 2) - 0.1 };
+    const ease = k => k <= 0 ? 0 : k >= 1 ? 1 : k * k * (3 - 2 * k);
+    const start = Math.floor(Math.random() * 1000);
+    return t => {
+      const i = Math.floor(t / EACH), since = t - i * EACH, a = thought(start + i), b = thought(start + i + 1);
+      const down = a.down + (b.down - a.down) * ease(since / 1500), turn = a.turn + (b.turn - a.turn) * ease(since / (a.down === b.down ? 450 : 1300));
+      const chew = Math.sin(t * 0.011) * 0.025 * (0.35 + 0.65 * down);
+      neck.rotation.set(down * 0.34, turn * 0.22, 0);
+      neck2.rotation.set(down * 0.32, turn * 0.30, 0);
+      skull.rotation.set(down * 0.08 + chew, turn * 0.42, 0);
+      if (tail) {
+        const flick = luck(start + i, 3) < 0.45 ? ease(since / 200) * ease((1100 - since) / 300) : 0;
+        tail.rotation.set(-0.5 * flick, Math.sin(t * 0.028) * 0.5 * flick, 0);
+      }
+    };
+  }
+
+  // An owl's eyelids: two shallow caps the color of its face, there while it blinks.
+  function lids(spots) {
+    const g = new THREE.Group(), mat = new THREE.MeshStandardMaterial({ color: 0x6e4018, roughness: 0.92 });
+    for (const [x, y, z, turn] of spots) {
+      const lid = new THREE.Mesh(new THREE.SphereGeometry(0.047, 18, 12), mat);
+      lid.position.set(x, y, z); lid.rotation.y = turn; lid.scale.z = 0.3;
+      g.add(lid);
+    }
+    g.visible = false;
+    return g;
+  }
+
+  // Car paint: what shines throws back the sky over it and the ground beside it.
+  // shine(x, y, z) → 0..1 says how much, place by place.
+  function polish({ geometry: geo, material: mat }, shine) {
+    const P = geo.attributes.position, how = new Float32Array(P.count);
+    for (let i = 0; i < P.count; i++) how[i] = shine(P.getX(i), P.getY(i), P.getZ(i));
+    geo.setAttribute('aShine', new THREE.BufferAttribute(how, 1));
+    mat.onBeforeCompile = shader => {
+      shader.uniforms.uOutdoors = FX.light;
+      shader.vertexShader = 'attribute float aShine;\nvarying float vShine;\n' + shader.vertexShader
+        .replace('#include <begin_vertex>', '#include <begin_vertex>\n  vShine = aShine;');
+      shader.fragmentShader = 'uniform vec3 uOutdoors;\nvarying float vShine;\n' + shader.fragmentShader
+        .replace('#include <roughnessmap_fragment>', `#include <roughnessmap_fragment>
+          float shine = vShine * (1.0 - snowK);
+          roughnessFactor = mix(roughnessFactor, 0.3, shine);`)
+        .replace('#include <aomap_fragment>', `#include <aomap_fragment>
+          {
+            vec3 back = inverseTransformDirection(reflect(-geometry.viewDir, geometry.normal), viewMatrix);
+            vec3 seen = mix(mix(vec3(0.10, 0.12, 0.07), vec3(0.32, 0.36, 0.43), uLies), mix(vec3(0.80, 0.88, 0.95), vec3(0.30, 0.46, 0.72), clamp(back.y * 1.3, 0.0, 1.0)), smoothstep(-0.05, 0.12, back.y));
+            float edge = 1.0 - clamp(dot(geometry.normal, geometry.viewDir), 0.0, 1.0);
+            reflectedLight.indirectSpecular += seen * uOutdoors * shine * (0.05 + 0.45 * edge * edge * edge * edge);
+          }`);
+    };
+    mat.customProgramCacheKey = () => 'car paint';
+    snowCap.dust(mat);
+  }
+  // the truck: its wheels, sills and bed are dull
+  const truckShine = (x, y, z) => {
+    if (Math.min(Math.hypot(z - 1.7, y - 0.47), Math.hypot(z + 1.56, y - 0.47)) < 0.56 || y < 0.62) return 0.08;
+    return z < -0.8 && z > -2.5 && Math.abs(x) < 0.8 && y < 1.5 ? 0.08 : 1;
+  };
+  // Snow settled over the top of a thing: as deep as `deep` m on what's nearly
+  // flat, thinning to nothing at every edge, step and slope. (What is steeper
+  // only gets dusted.) Seen from above in cells of CELL m.
+  function settled({ geometry: geo }, deep, lowest) {
+    const CELL = 0.04, ROUND = 0.17, P = geo.attributes.position, I = geo.index;
+    geo.computeBoundingBox();
+    const { min, max } = geo.boundingBox, x0 = min.x - CELL, z0 = min.z - CELL;
+    const nx = Math.ceil((max.x - x0) / CELL) + 2, nz = Math.ceil((max.z - z0) / CELL) + 2;
+    const top = new Float32Array(nx * nz).fill(-1), a = new THREE.Vector3(), b = a.clone(), c = a.clone();
+    for (let t = 0; t < I.count; t += 3) {        // the highest surface over each corner of the grid
+      a.fromBufferAttribute(P, I.getX(t)); b.fromBufferAttribute(P, I.getX(t + 1)); c.fromBufferAttribute(P, I.getX(t + 2));
+      const whole = (b.x - a.x) * (c.z - a.z) - (c.x - a.x) * (b.z - a.z);
+      if (Math.abs(whole) < 1e-9) continue;
+      const i1 = Math.floor((Math.max(a.x, b.x, c.x) - x0) / CELL), k1 = Math.floor((Math.max(a.z, b.z, c.z) - z0) / CELL);
+      for (let k = Math.ceil((Math.min(a.z, b.z, c.z) - z0) / CELL); k <= k1; k++) for (let i = Math.ceil((Math.min(a.x, b.x, c.x) - x0) / CELL); i <= i1; i++) {
+        const x = x0 + i * CELL, z = z0 + k * CELL;
+        const v = ((x - a.x) * (c.z - a.z) - (c.x - a.x) * (z - a.z)) / whole, w = ((b.x - a.x) * (z - a.z) - (x - a.x) * (b.z - a.z)) / whole;
+        if (v < 0 || w < 0 || v + w > 1) continue;
+        top[k * nx + i] = Math.max(top[k * nx + i], a.y + v * (b.y - a.y) + w * (c.y - a.y));
+      }
+    }
+    // how far each corner is from where snow slides off
+    const far = new Float32Array(nx * nz);
+    for (let k = 1; k < nz - 1; k++) for (let i = 1; i < nx - 1; i++) {
+      const o = k * nx + i, h = top[o];
+      if (h > lowest && [1, -1, nx, -nx].every(d => Math.abs(top[o + d] - h) < CELL * 0.55)) far[o] = 9;
+    }
+    const nearer = (o, d, way) => { far[o] = Math.min(far[o], far[o + d] + way); };
+    const D = CELL * Math.SQRT2;
+    for (let k = 1; k < nz - 1; k++) for (let i = 1; i < nx - 1; i++) { const o = k * nx + i; nearer(o, -1, CELL); nearer(o, -nx, CELL); nearer(o, -nx - 1, D); nearer(o, -nx + 1, D); }
+    for (let k = nz - 2; k > 0; k--) for (let i = nx - 2; i > 0; i--) { const o = k * nx + i; nearer(o, 1, CELL); nearer(o, nx, CELL); nearer(o, nx + 1, D); nearer(o, nx - 1, D); }
+    let thick = far.map(d => { const e = 1 - Math.min(1, d / ROUND); return deep * Math.sqrt(1 - e * e); });
+    for (let r = 0; r < 2; r++) thick = thick.map((t, o) => far[o] > 0 ? (t * 2 + thick[o - 1] + thick[o + 1] + thick[o - nx] + thick[o + nx]) / 6 : 0);
+    const id = new Int32Array(nx * nz).fill(-1), pos = [], lift = [], idx = [];
+    const point = o => {
+      if (id[o] < 0) {
+        id[o] = pos.length / 3;
+        // (where there is none its edge tucks in just under the surface)
+        pos.push(x0 + (o % nx) * CELL, top[o] + (thick[o] || -0.012), z0 + Math.floor(o / nx) * CELL);
+        lift.push(0, thick[o] ? thick[o] + 0.012 : 0, 0);
+      }
+      return id[o];
+    };
+    for (let k = 0; k < nz - 1; k++) for (let i = 0; i < nx - 1; i++) {
+      const o = k * nx + i, four = [o, o + nx, o + nx + 1, o + 1], high = four.map(q => top[q]);
+      if (!four.some(q => thick[q] > 0) || Math.max(...high) - Math.min(...high) > 0.1) continue;
+      const [p0, p1, p2, p3] = four.map(point);
+      idx.push(p0, p1, p2, p0, p2, p3);
+    }
+    const out = new THREE.BufferGeometry();
+    out.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    out.setAttribute('aLift', new THREE.Float32BufferAttribute(lift, 3));
+    out.setIndex(idx); out.computeVertexNormals();
+    return out;
+  }
+
+  // file name → what its stand-in is told about how it moves
+  const LIST = {
+    deer: { kind: 'watch', move: watchful },
+    bear: { kind: 'graze', lift: 0.12, nod: 0.3, tone: 0xa8b0d0 },      // (tone: its picture, painted for a studio, is too orange in the sun)
+    squirrel: { kind: 'nibble', flick: -0.16 },
+    mouse: { kind: 'nibble', flick: 0.12 },
+    trx: { kind: 'parked', shine: truckShine, snow: [0.13, 0.95] },
+    rowboat: { kind: 'boat', tone: 0xb9b49c },
+    boulder: { kind: 'stone' }, 'boulder-far': { kind: 'stone' }, crag: { kind: 'stone' },      // see SHORE
+    owl: { kind: 'perch', turn: 0.75, at: [0, -0.24, -0.055], lids: [[-0.077, 0.56, 0.143, -0.5], [0.046, 0.56, 0.17, 0.25]] },
+  };
+  const NUMBERS = { 5120: Int8Array, 5121: Uint8Array, 5122: Int16Array, 5123: Uint16Array, 5125: Uint32Array, 5126: Float32Array };
+  const PARTS = { SCALAR: 1, VEC2: 2, VEC3: 3, VEC4: 4 };
+
+  // Reads the one mesh in a .glb made by tools/bake-model.py.
+  async function read(name) {
+    const res = await fetch(`models/${name}.glb`);
+    if (!res.ok) throw new Error(`models/${name}.glb: ${res.status}`);
+    const file = await res.arrayBuffer(), textLength = new DataView(file).getUint32(12, true);
+    const g = JSON.parse(new TextDecoder().decode(new Uint8Array(file, 20, textLength))), start = 28 + textLength;
+    const numbers = i => {
+      const a = g.accessors[i], v = g.bufferViews[a.bufferView], T = NUMBERS[a.componentType], n = PARTS[a.type];
+      const step = v.byteStride ? v.byteStride / T.BYTES_PER_ELEMENT : n;
+      const raw = new T(file, start + v.byteOffset, v.byteLength / T.BYTES_PER_ELEMENT);
+      if (a.type === 'SCALAR' && !a.normalized) return raw.slice(0, a.count);       // the triangles
+      const full = a.normalized ? 2 ** (8 * T.BYTES_PER_ELEMENT - (T === Int8Array || T === Int16Array ? 1 : 0)) - 1 : 1;
+      const out = new Float32Array(a.count * n);
+      for (let k = 0; k < a.count; k++) for (let c = 0; c < n; c++) out[k * n + c] = raw[k * step + c] / full;
+      return out;
+    };
+    const picture = async i => {
+      const image = g.images[g.textures[i].source], v = g.bufferViews[image.bufferView];
+      const url = URL.createObjectURL(new Blob([new Uint8Array(file, start + v.byteOffset, v.byteLength)], { type: image.mimeType }));
+      const tex = await new THREE.TextureLoader().loadAsync(url);
+      URL.revokeObjectURL(url);
+      tex.flipY = false; tex.anisotropy = MAX_ANISO;
+      return tex;
+    };
+
+    const { attributes: at, indices } = g.meshes[0].primitives[0], node = g.nodes[0], skin = g.materials[0];
+    const geo = new THREE.BufferGeometry();
+    geo.setIndex(new THREE.BufferAttribute(numbers(indices), 1));
+    geo.setAttribute('position', new THREE.BufferAttribute(numbers(at.POSITION), 3));
+    geo.setAttribute('normal', new THREE.BufferAttribute(numbers(at.NORMAL), 3));
+    geo.setAttribute('uv', new THREE.BufferAttribute(numbers(at.TEXCOORD_0), 2));
+    geo.scale(...node.scale).translate(...node.translation);
+    const mat = new THREE.MeshStandardMaterial({ map: await picture(skin.pbrMetallicRoughness.baseColorTexture.index), roughness: 0.92, color: LIST[name].tone || 0xffffff });
+    mat.map.encoding = THREE.sRGBEncoding;
+    if (skin.normalTexture) { mat.normalMap = await picture(skin.normalTexture.index); mat.normalScale.set(1, -1); }
+
+    // the parts that move (head, legs, tail) each hang from a bone; the file
+    // says how much every point follows each of them, and the body has the rest
+    const { pivots, parents = {} } = g.meshes[0].extras, names = Object.keys(pivots);
+    let mesh;
+    const bones = {};
+    if (names.length) {
+      const n = geo.attributes.position.count, follow = names.map(k => numbers(at['_' + k.toUpperCase()]));
+      const which = new Uint16Array(n * 4), how = new Float32Array(n * 4);
+      for (let i = 0; i < n; i++) {
+        const top = follow.map((w, k) => [w[i], k + 1]).sort((a, b) => b[0] - a[0]).slice(0, 3);
+        const sum = Math.max(1, top.reduce((s, [w]) => s + w, 0));
+        how[i * 4] = 1 - top.reduce((s, [w]) => s + w, 0) / sum;
+        top.forEach(([w, k], j) => { which[i * 4 + j + 1] = k; how[i * 4 + j + 1] = w / sum; });
+      }
+      geo.setAttribute('skinIndex', new THREE.BufferAttribute(which, 4));
+      geo.setAttribute('skinWeight', new THREE.BufferAttribute(how, 4));
+      mat.skinning = true;
+      mesh = new THREE.SkinnedMesh(geo, mat);
+      const body = new THREE.Bone();
+      mesh.add(body);
+      for (const k of names) {
+        bones[k] = new THREE.Bone();
+        bones[k].position.fromArray(pivots[k]);
+        const up = parents[k];                 // a head hangs from its neck
+        if (up) bones[k].position.sub(new THREE.Vector3().fromArray(pivots[up]));
+        (up ? bones[up] : body).add(bones[k]);
+      }
+      mesh.updateMatrixWorld(true);
+      mesh.bind(new THREE.Skeleton([body, ...names.map(k => bones[k])]));
+    } else mesh = new THREE.Mesh(geo, mat);
+    mesh.castShadow = mesh.receiveShadow = true;
+    return { mesh, bones };
+  }
+
+  const coming = Object.keys(LIST).map(name => read(name).then(m => [name, m], err => { console.warn(err); return null; }));
+
+  // one rowboat, twice: afloat at the dock, and a bigger one drawn up on the sand
+  function moor({ mesh }) {
+    mesh.material.onBeforeCompile = shader => {              // (weathered: less orange)
+      shader.fragmentShader = shader.fragmentShader.replace('#include <map_fragment>', '#include <map_fragment>\n  diffuseColor.rgb = mix(vec3(dot(diffuseColor.rgb, vec3(0.33, 0.5, 0.17))), diffuseColor.rgb, 0.62);');
+    };
+    mesh.material.customProgramCacheKey = () => 'boat';
+    snowCap.dust(mesh.material);
+    const snow = settled(mesh, 0.06, 0.2);
+    for (const [boat, size, y] of [[boatObj, 1, -0.27], [shoreBoat, 1.2, 0]]) {
+      const own = mesh.clone();
+      own.castShadow = own.receiveShadow = false;        // (far outside the sun's shadow map)
+      own.scale.setScalar(size); own.position.y = y;
+      own.add(snowCap.mesh(snow));
+      boat.clear(); boat.add(own);
+      shore.outfit(boat, own, boat === boatObj);
+    }
+  }
+
+  // The stand-in keeps its place, and everything that points at it; only what
+  // it's made of changes.
+  function place(name, got) {
+    if (LIST[name].kind === 'stone') return shore.dress(name, got);
+    if (LIST[name].kind === 'boat') return moor(got);
+    const { mesh, bones } = got, old = [...yardAnimals, porchOwl, parkedTruck].find(a => a.userData.model === name);
+    if (!old) return;
+    const about = LIST[name], ud = old.userData;
+    old.clear();
+    old.add(mesh);
+    if (about.shine) polish(mesh, about.shine);
+    if (about.snow) old.add(snowCap.mesh(settled(mesh, ...about.snow)));
+    if (about.at) mesh.position.fromArray(about.at);
+    for (const k of ['head', 'tail', 'skull', 'eyes']) ud[k] = bones[k] || null;
+    ud.kind = about.kind; ud.lift = about.lift; ud.nod = about.nod || 0;
+    ud.move = about.move ? about.move(bones) : null;
+    if (about.flick) ud.flick = about.flick;
+    ud.turn = about.turn || 1;
+    ud.lids = about.lids ? lids(about.lids) : null;
+    if (ud.lids) { ud.lids.position.copy(bones.head.position).negate(); bones.head.add(ud.lids); }
+  }
+  // resolves when they're in place, or after `patience` ms (late ones are placed as they come)
+  function arrive(patience) {
+    const all = Promise.all(coming.map(c => c.then(got => { if (got) place(...got); })));
+    return Promise.race([Promise.all([all, shore.picture]), new Promise(done => setTimeout(done, patience))]);
+  }
+  return { arrive };
+})();
+</script>
 <script type="text/x-world-part" data-label="Waking the animals" data-weight="8">
 // ==========================================================
 // DOGS — Ellie (yellow chihuahua), Luna (black chihuahua), Nova (border collie/aussie mix)
@@ -10901,10 +12120,10 @@ const yardAnimals = [];
   // these sit beyond the tree-free strip (|x|<=7 AND |z|<=7) — they may end
   // up near procedural trees but that just reads as "in the woods".
   const placements = [
-    { make: makeDeer,     x: 14.5, z: 10.5, ry: -0.7 }, // away from the parked truck
-    { make: makeBear,     x: -12.0, z: 4.5, ry:  1.0 },
-    { make: makeMouse,    x:  4.5, z: 11.0, ry:  0.4 },
-    { make: makeSquirrel, x: -5.5, z: 12.0, ry: -0.5 },
+    { make: makeDeer,     x: 14.5, z: 10.5, ry: -0.7, model: 'deer' }, // away from the parked truck
+    { make: makeBear,     x: -12.0, z: 4.5, ry:  1.0, model: 'bear' },
+    { make: makeMouse,    x:  4.5, z: 11.0, ry:  0.4, model: 'mouse' },
+    { make: makeSquirrel, x: -5.5, z: 12.0, ry: -0.5, model: 'squirrel' },
   ];
   for (const p of placements) {
     const a = p.make();
@@ -10912,6 +12131,7 @@ const yardAnimals = [];
     // sunk a touch so no hoof or paw hangs in the air on a slope
     a.position.set(p.x, terrainHeight(p.x, p.z) - 0.015, p.z);
     a.rotation.y = p.ry;
+    a.userData.model = p.model;      // see MODELS
     outsideGroup.add(a);
     yardAnimals.push(a);
   }
@@ -11002,6 +12222,7 @@ let porchOwl = null;
   for (const part of owl.userData.animParts) fuseMeshes(part, owl.userData.animParts);
   owl.userData.head = headGrp;
   owl.userData.eyes = eyes;
+  owl.userData.model = 'owl';      // see MODELS
 
   // perch on the porch's front (outer-edge) rail, right of the steps: the
   // rail is at y=0.95, z=porchFarZ+0.25=-(ROOM.d/2 + 2.35); x=3.3 keeps the
@@ -11394,6 +12615,7 @@ function playThunder() {
 }
 function fireLightning() {
   lightningFlash = 1.0;                              // peak flash
+  if (meadow.on) meadow.api.strike();
   // draw the visible jagged bolt for ~250 ms
   regenerateLightningPath();
   lightningBoltLife = 1.0;
@@ -12703,17 +13925,20 @@ function fpResolve(nx, nz, cx, cz) {
   if (nz <= -29.9) {                               // past the plateau edge
     const sy = fpStairY(nx, nz);
     if (sy !== null) return { x: nx, z: nz, y: sy };          // on the switchback steps
-    if (nx >= DOCK_X - DOCK_HW && nx <= DOCK_X + DOCK_HW && nz <= DOCK_Z0 && nz >= DOCK_Z1) {
-      return { x: nx, z: nz, y: DOCK_Y };                      // walk the dock out over the water
+    const side = DOCK_HW - 0.12;
+    if (FP.groundY > DOCK_Y - 0.45 && FP.groundY < DOCK_Y + 0.5 && cz <= DOCK_Z0 && nz <= DOCK_Z0) {
+      // along the dock, out over the water
+      return { x: Math.max(DOCK_X - side, Math.min(DOCK_X + side, nx)), z: Math.max(DOCK_Z1 + 0.35, nz), y: DOCK_Y };
     }
-    if (nz <= BEACH_NEAR_Z) {                                  // out on the flat sand
-      nx = Math.max(-30, Math.min(30, nx));
-      nz = Math.max(BEACH_FAR_Z, Math.min(BEACH_NEAR_Z, nz));
-      return { x: nx, z: nz, y: STAIR_Y_BOT };
+    if (nz <= DOCK_Z0 && Math.abs(nx - DOCK_X) < DOCK_HW + 0.3) {
+      if (Math.abs(cx - DOCK_X) < RAMP_HW && FP.groundY > DOCK_Y - 0.45) return { x: nx, z: nz, y: DOCK_Y };   // up the ramp
+      return { x: cx, z: cz, y: shore.stand(cx, cz).y };       // (not in under it)
     }
+    if (nz <= BEACH_NEAR_Z) return shore.stand(nx, nz);        // out on the sand
     return { x: cx, z: cz, y: FP.groundY };                    // cliff edge / between flights — blocked
   }
   // plateau
+  if (meadow.on && !inCabin(nx, nz, 0.1)) return meadow.roam(nx, nz, cx, cz);
   nx = Math.max(FP_BOUNDS.xMin, Math.min(FP_BOUNDS.xMax, nx));
   nz = Math.min(FP_BOUNDS.zMax, nz);
   const insideCabin = inCabin(nx, nz, 0.1);
@@ -12727,12 +13952,21 @@ function boardBoat() {
 }
 function boatNearLand() {
   const bx = boatObj.position.x, bz = boatObj.position.z;
-  return bz > BEACH_FAR_Z - 1.4 ||                                       // run up onto the sand
+  return shore.ashore(bx, bz) ||                                         // run up onto the sand
     (Math.abs(bx - DOCK_X) < DOCK_HW + 1.9 && bz <= DOCK_Z0 && bz >= DOCK_Z1); // alongside the dock
 }
 function disembarkBoat() {
   FP.inBoat = false; FP.posture = 'standing';
-  const dz = Math.max(DOCK_Z1 + 0.6, Math.min(DOCK_Z0 - 0.4, boatObj.position.z));
+  const bx = boatObj.position.x, bz = boatObj.position.z;
+  if (shore.ashore(bx, bz) && Math.abs(bx - DOCK_X) >= DOCK_HW + 1.9) {   // out onto the sand beside it
+    const at = shore.stand(bx, bz + 2);
+    FP.groundY = at.y; FP.eyeCur = STAND_EYE;
+    camera.position.set(at.x, at.y + STAND_EYE, at.z);
+    camera.quaternion.copy(fpLookQuat(camera.position, new THREE.Vector3(at.x, camera.position.y, at.z + 4)));
+    if (FP.controls) FP.controls.syncFromCamera();
+    return;
+  }
+  const dz = Math.max(DOCK_Z1 + 0.6, Math.min(DOCK_Z0 - 0.4, bz));
   FP.groundY = DOCK_Y; FP.eyeCur = STAND_EYE;
   camera.position.set(DOCK_X, DOCK_Y + STAND_EYE, dz);                   // step onto the dock
   camera.quaternion.copy(fpLookQuat(camera.position, new THREE.Vector3(DOCK_X, camera.position.y, DOCK_Z0 + 4)));
@@ -12788,7 +14022,7 @@ function fpPickTarget() {
   }
   if (inside) for (const dg of dogs) consider({ kind: 'dog', dog: dg, range: 1.7 });
   if (!inside && porchOwl) consider({ kind: 'owl', x: porchOwl.position.x, z: porchOwl.position.z, range: 1.7 });
-  if (!inside && boatObj && cz < BEACH_NEAR_Z + 2) consider({ kind: 'boat', x: boatObj.position.x, z: boatObj.position.z, range: 2.6 });
+  if (!inside && boatObj && cz < BEACH_NEAR_Z + 2) consider({ kind: 'boat', x: boatObj.position.x, z: boatObj.position.z, range: 2.9 });
   return best;
 }
 
@@ -13254,11 +14488,10 @@ function updateFP(now) {
     if (FP.analog.active) desired.addScaledVector(fwd, -FP.analog.y).addScaledVector(right, FP.analog.x);
     if (desired.lengthSq() > 0) desired.normalize().multiplyScalar(BOAT_SPEED * (FP.keys.run ? 1.6 : 1));
     FP.velocity.lerp(desired, Math.min(1, dt * 2.5));            // heavy, glidey boat
-    let bx = Math.max(-55, Math.min(55, boatObj.position.x + FP.velocity.x * dt));
-    let bz = Math.max(-150, Math.min(BEACH_FAR_Z + 0.6, boatObj.position.z + FP.velocity.z * dt));
+    const [bx, bz] = shore.row(boatObj.position.x + FP.velocity.x * dt, boatObj.position.z + FP.velocity.z * dt, boatObj.position.x, boatObj.position.z);
     boatObj.position.x = bx; boatObj.position.z = bz;
     if (FP.velocity.lengthSq() > 0.06) boatObj.rotation.y = Math.atan2(FP.velocity.x, FP.velocity.z);
-    const bobY = Math.sin(now * 0.0016) * 0.12 + Math.sin(now * 0.0031 + 1.0) * 0.05;
+    const bobY = shore.rise(bx, bz, shore.uniforms.uTime.value) + Math.sin(now * 0.0016) * 0.02;
     boatObj.position.y = WATER_Y + bobY;
     camera.position.set(bx, WATER_Y + bobY + BOAT_EYE, bz);
     const nearShore = boatNearLand();
@@ -13329,7 +14562,7 @@ function updateFP(now) {
   }
   const running = FP.keys.run || (FP.analog.active && stickAmount > 0.92);
   if (desired.lengthSq() > 0) {
-    desired.normalize().multiplyScalar(FP.speed * (running ? FP.runMul : 1) * (running ? 1 : stickAmount));
+    desired.normalize().multiplyScalar(FP.speed * (running ? FP.runMul : 1) * (running ? 1 : stickAmount) * meadow.tread(camera.position.x, camera.position.z));
   }
   FP.velocity.lerp(desired, Math.min(1, dt * 14));
 
@@ -13795,6 +15028,7 @@ function updateSky() {
   const w = skyWeather;
   washSky(_skyCol, _skyHorizon, w, 1 - 0.18 * w);
   washSky(_zenithCol, _skyZenith, w, 1 - 0.3 * w);
+  const real = meadow.on ? meadow.colorSky(_skyHorizon, _skyZenith) : null;
   skyUniforms.horizonColor.value.copy(_skyHorizon);
   skyUniforms.zenithColor.value.copy(_skyZenith);
   scene.background = _skyHorizon;
@@ -13812,14 +15046,8 @@ function updateSky() {
     skyUniforms.moonDir.value.copy(moon.position).sub(camera.position).normalize();
     skyUniforms.moonStrength.value = clear;
   } else skyUniforms.moonStrength.value = 0;
-  // the ocean reflects this same sky
-  oceanUniforms.uHorizon.value.copy(_skyHorizon);
-  oceanUniforms.uZenith.value.copy(_skyZenith);
-  oceanUniforms.uSunDir.value.copy(skyUniforms.sunDir.value);
-  oceanUniforms.uSunColor.value.copy(skyUniforms.sunColor.value);
-  oceanUniforms.uSunStrength.value = skyUniforms.sunStrength.value;
-  oceanUniforms.uMoonDir.value.copy(skyUniforms.moonDir.value);
-  oceanUniforms.uMoonStrength.value = skyUniforms.moonStrength.value;
+  // the sea reflects this same sky
+  shore.light(_skyHorizon, _skyZenith, clear, real);
   // the mountains' haze is the same horizon, sun glow included
   hazeUniforms.uHazeColor.value.copy(_skyHorizon);
   hazeUniforms.uHazeSunDir.value.copy(skyUniforms.sunDir.value);
@@ -14494,7 +15722,7 @@ function grassBlocked(x, z) {
   if ((x + 1.2) ** 2 + (z + 16) ** 2 < 1.4 ** 2) return true;         // fire ring
   if ((x + 5.3) ** 2 + (z + 17) ** 2 < 1.9 ** 2) return true;         // tent
   const tx = x - 10.6, tz = z - 5.4, c = Math.cos(0.35), s = Math.sin(0.35);
-  if (Math.abs(tx * c + tz * s) < 1.2 && Math.abs(-tx * s + tz * c) < 2.45) return true;   // truck
+  if (Math.abs(tx * c + tz * s) < 1.2 && Math.abs(-tx * s + tz * c) < 2.7) return true;   // truck
   if (x > -5.8 && x < -1.6 && z < -27.8) return true;                // stair deck
   return z < CLIFF_EDGE_Z + 0.9;                                     // cliff lip
 }
@@ -14834,19 +16062,6 @@ const rainSplashes = fxPoints(fxCount(260, 110), fxSeeds(fxCount(260, 110), (i, 
     gl_FragColor = vec4(vColor, a);
   }` });
 
-// ---- GLINTS — sparkles dancing on the open water ----
-const GLINT_VS = FX_POINT_HEAD + `
-  void main() {
-    float s = pow(max(0.0, sin(uTime * (0.8 + aSeed.y * 1.6) + aSeed.x * 60.0)), 18.0);
-    vAlpha = s * uIntensity;
-    vColor = uLight;
-    place(position, aSeed.w * (0.5 + s));
-  }`;
-const oceanGlints = fxPoints(fxCount(460, 170), fxSeeds(fxCount(460, 170), (i, p, s) => {
-  p.set([(Math.random() - 0.5) * 280, WATER_Y + 0.12, BEACH_FAR_Z - 3 - Math.pow(Math.random(), 1.6) * 200], i * 3);
-  s.set([Math.random(), Math.random(), 0, 0.35 + Math.random() * 0.45], i * 4);
-}), GLINT_VS, { uniforms: { uMinPx: { value: 1.5 } } });
-
 // ---- BURSTS — sparkles when you open a project, confetti on a new find ----
 const BURST_VS = `
   uniform float uTime, uScale;
@@ -14970,7 +16185,7 @@ const contactShadows = (() => {
   // (one shared darkness so the exterior decals merge into a single mesh)
   add(0, 0, ROOM.w + 2.6, ROOM.d + 2.6, 0, -0.03, 0.36);
   add(0, -ROOM.d / 2 - 1.6, ROOM.w + 2.2, 3.4, 0, -0.03, 0.36);
-  add(10.6, 5.4, 2.9, 5.4, -0.35, -0.03, 0.36);
+  add(10.6, 5.4, 3, 6, -0.35, -0.03, 0.36);
   add(-5.3, -17, 2.7, 3.4, -0.45, -0.03, 0.36);
   add(-1.2, -16, 2.3, 2.3, 0, -0.03, 0.36);
   add(2.2, ROOM.d / 2 + 0.65, 1.9, 1.15, 0, -0.03, 0.36);
@@ -15005,13 +16220,13 @@ function updateFX(t) {
   set(campfireSparks, dryness);
   set(chimneySmoke, chimneyStack && !chimneyStack.visible ? 0 : 1);   // no smoke from a lifted-off chimney
   set(campfireSmokeFx, campfireWetness);
-  set(fireflies, fair ? night * (w === 'clear' ? 1 : 0.6) : 0);
-  set(pollen, fair ? (1 - night) * 0.55 : 0);
-  set(fallingLeaves, w === 'snow' ? 0 : 1);
-  set(butterflies, w === 'clear' ? Math.max(0, 1 - night * 2) : 0);
+  const thawed = 1 - snowAccum;
+  set(fireflies, fair ? night * (w === 'clear' ? 1 : 0.6) * thawed : 0);
+  set(pollen, fair ? (1 - night) * 0.55 * thawed : 0);
+  set(fallingLeaves, w === 'snow' ? 0 : thawed);
+  set(butterflies, w === 'clear' ? Math.max(0, 1 - night * 2) * thawed : 0);
   set(roomDust, 0.35 + (1 - night) * 0.25);
   set(rainSplashes, rainSystem ? Math.min(1, rainSystem.intensity / 1.2) : 0);
-  set(oceanGlints, (0.25 + (1 - night) * 0.75) * (1 - skyWeather * 0.8));
   bursts.pts.visible = true;
 }
 
@@ -15066,27 +16281,17 @@ function updateLightGlows() {
   // everything the code animates, toggles, highlights or re-tints later
   const dynamic = new Set([
     sun, moon, starsPoints, programmer, deskChairObj, sideChairObj, tvObject, doorPivot,
-    porchOwl, boatObj, campfireEmbers, fpHighlight, fpFlashlight,
+    porchOwl, parkedTruck, boatObj, campfireEmbers, fpHighlight, fpFlashlight,
     rainSystem && rainSystem.mesh, snowSystem && snowSystem.mesh, lightningBolt && lightningBolt.mesh,
     ...campChairObjs, ...dogs, ...yardAnimals, ...birds,
     ...flames, ...campfireFlames, ...campfireSmoke, ...smokeParticles,
-    ...fireplaceInteriorParts, ...snowCaps, ...foamRibbons, ...infoIcons, ...wallMounted,
+    ...fireplaceInteriorParts, ...snowCaps, ...infoIcons, ...wallMounted,
     ...wallData.map(w => w.mesh), ...lavaBlobs.map(b => b.mesh),
-    ...seaRocks.flatMap(r => [r.ring, r.splash]),
     ...dogs.map(d => d.userData.ball),
     ...(window.snowGroundMeshes || []),
   ].filter(Boolean));
   bakeStaticMeshes(root, { skip: dynamic });
   bakeStaticMeshes(outsideGroup, { skip: dynamic });
-  // The cliff's pieces are now one mesh, so they can share box-projected
-  // world UVs: rock strata at one scale on the 1200-unit face and the small
-  // ledges alike (a single texture repeat used to stretch one or the other).
-  const cliffs = outsideGroup.children.filter(m => m.userData.baked && m.material === cliffMat);
-  if (cliffs.length) {
-    for (const m of cliffs) boxProjectUVs(m.geometry, 12);
-    cliffMat.map.repeat.set(1, 1);
-    cliffMat.map.anisotropy = MAX_ANISO;
-  }
   // objects that move, hide or get outlined as a whole keep their group,
   // but the parts inside each one can still be merged together
   // (any of them, and the animated models below, can list parts that move on
@@ -15653,16 +16858,18 @@ const post = (() => {
   const brightMat = pass(`
     uniform sampler2D tSrc;
     uniform vec2 uTexel;
-    uniform float uThreshold, uKnee;
+    uniform float uThreshold, uKnee, uMeadow;
     varying vec2 vUv;
     void main() {
-      vec3 c = texture2D(tSrc, vUv + uTexel * vec2(-1.0, -1.0)).rgb + texture2D(tSrc, vUv + uTexel * vec2(1.0, -1.0)).rgb
-             + texture2D(tSrc, vUv + uTexel * vec2(-1.0, 1.0)).rgb + texture2D(tSrc, vUv + uTexel * vec2(1.0, 1.0)).rgb;
-      c *= 0.25;
+      vec4 s = texture2D(tSrc, vUv + uTexel * vec2(-1.0, -1.0)) + texture2D(tSrc, vUv + uTexel * vec2(1.0, -1.0))
+             + texture2D(tSrc, vUv + uTexel * vec2(-1.0, 1.0)) + texture2D(tSrc, vUv + uTexel * vec2(1.0, 1.0));
+      vec3 c = s.rgb * 0.25;
       float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
       c *= smoothstep(uThreshold, uThreshold + uKnee, l);
+      // the meadow's part of the picture is marked by its alpha of 0: it has a glow of its own
+      c *= mix(1.0, clamp(s.a * 0.25, 0.0, 1.0), uMeadow);
       gl_FragColor = vec4(c, 1.0);
-    }`, { tSrc: { value: null }, uTexel: { value: new THREE.Vector2() }, uThreshold: { value: 0.88 }, uKnee: { value: 0.18 } });
+    }`, { tSrc: { value: null }, uTexel: { value: new THREE.Vector2() }, uThreshold: { value: 0.88 }, uKnee: { value: 0.18 }, uMeadow: { value: 0 } });
   const downMat = pass(`
     uniform sampler2D tSrc;
     uniform vec2 uTexel;
@@ -15738,6 +16945,7 @@ const post = (() => {
         const night = starsPoints ? starsPoints.userData.targetOpacity || 0 : 0;
         brightMat.uniforms.uThreshold.value = 0.88 - night * 0.14;
         compositeMat.uniforms.uBloom.value = 0.5 + night * 0.4;
+        brightMat.uniforms.uMeadow.value = meadow.on ? 1 : 0;
         brightMat.uniforms.tSrc.value = sceneRT.texture;
         brightMat.uniforms.uTexel.value.set(1 / size.x, 1 / size.y);
         draw(brightMat, mips[0]);
@@ -15788,6 +16996,7 @@ const adaptiveRes = {
   lastUpgrade: -Infinity,
   noMoreUpgrades: false,                  // set once a step up proved too costly
   sample(dtMs) {
+    if (meadow.struggling(dtMs)) { this.samples.length = 0; this.lastChange = performance.now(); return; }
     if (!(dtMs > 0 && dtMs < 250)) return; // tab switches and one-off hitches
     this.samples.push(dtMs);
     if (this.samples.length < 90) return;
@@ -15796,6 +17005,7 @@ const adaptiveRes = {
     const median = sorted[sorted.length >> 1];
     this.samples.length = 0;
     if (now - this.lastChange < 2500) return;
+    if (meadow.pace(median)) { this.lastChange = now; return; }
     let next = this.ratio;
     // already at the floor and still slow: give up the bloom passes first
     if (median > 24 && this.ratio <= QUALITY.minPixelRatio && post && post.bloom) {
@@ -16076,6 +17286,7 @@ const cabinBuild = (() => {
   }
   return {
     get active() { return active; },
+    get progress() { return active ? Math.min(1, time.value / END) : 1; },
     prime, update, finish,
     // is `o` still waiting to be built? (its glow stays off until then)
     hides(o) { return active && inBuild(o.getWorldPosition(v)); },
@@ -16465,53 +17676,6 @@ function animate() {
     }
   }
 
-  // ocean waves roll on the GPU
-  oceanUniforms.uTime.value = t / 1000;
-
-  // SEA-ROCK FOAM — each rock has a ring that grows + fades and an inner
-  // splash disc on an opposite phase, so the water reads as bouncing off it.
-  for (const sr of seaRocks) {
-    const rPh = t * 0.0011 + sr.ring.userData.phase;
-    const rPulse = (Math.sin(rPh) + 1) * 0.5;          // 0..1
-    const rScale = 0.85 + rPulse * 0.45;
-    sr.ring.scale.setScalar(rScale);
-    sr.ring.material.opacity = 0.65 * (1 - rPulse * 0.65);
-
-    const sPh = t * 0.0014 + sr.splash.userData.phase;
-    const sPulse = (Math.sin(sPh) + 1) * 0.5;
-    sr.splash.scale.setScalar(0.7 + sPulse * 0.55);
-    sr.splash.material.opacity = 0.55 * (1 - sPulse * 0.7);
-  }
-
-  // FOAM RIBBONS — every layer evaluates the SAME wave equation at the same
-  // time/phase, scaled by its own amplitude. That makes the layers ride the
-  // same wave: each is a colored echo of the one in front of it, so the foam
-  // builds smoothly from ocean blue out at the back to bright white at shore.
-  if (foamRibbons.length) {
-    const tt = t * 0.0008;
-    const baseSwell =
-      // a function of x and t that we sample once per vertex per frame
-      // (computed inside the loop below); this comment documents intent
-      0;
-    void baseSwell;
-    for (const ribbon of foamRibbons) {
-      const ud = ribbon.userData;
-      const pos = ribbon.geometry.attributes.position;
-      const a = ud.amp;
-      for (let i = 0; i < pos.count; i++) {
-        const lx = pos.getX(i);
-        const swell =
-          Math.sin(lx * 0.05 + tt * 1.4) * 1.4 * a +
-          Math.sin(lx * 0.13 - tt * 0.8) * 0.6 * a +
-          Math.sin(lx * 0.31 + tt * 2.2) * 0.22 * a;
-        pos.setY(i, ud.baseY[i] + swell);
-      }
-      pos.needsUpdate = true;
-      // shared opacity pulse so the whole stack breathes together
-      ribbon.material.opacity = ud.baseOpacity * (0.85 + 0.15 * Math.sin(tt * 0.7));
-    }
-  }
-
   // star twinkle — read the target opacity (set in applyTime) and modulate
   if (starsPoints) {
     const target = starsPoints.userData.targetOpacity || 0;
@@ -16523,6 +17687,7 @@ function animate() {
   // head level and glancing about); the mouse's tail sways, the squirrel's flicks
   for (const a of yardAnimals) {
     const ud = a.userData;
+    if (ud.move) { ud.move(t); continue; }      // see MODELS
     if (!ud.head) continue;
     if (ud.kind === 'graze') {
       const ph = t * 0.0015 + ud.bob;
@@ -16532,7 +17697,7 @@ function animate() {
       const cycle = (Math.sin(ph * 0.4) + 1) * 0.5;
       const k = cycle > 0.85 ? (cycle - 0.85) / 0.15 : 0;
       const lift = k * k * (3 - 2 * k);
-      ud.head.rotation.x = chew * (1 - lift) - lift * ud.lift;
+      ud.head.rotation.x = (chew + (ud.nod || 0)) * (1 - lift) - lift * ud.lift;
       if (ud.skull) {
         ud.skull.rotation.x = ud.skullRest + lift * (ud.skullUp - ud.skullRest + ud.lift);
         ud.skull.rotation.y = lift * Math.sin(ph * 1.7) * 0.45;
@@ -16561,9 +17726,12 @@ function animate() {
     porchOwl.userData.head.rotation.y = petting
       ? Math.sin(t * 0.02) * 1.2                       // excited fast head-swivel when petted
       : Math.sin(ph) * 0.55 + Math.sin(ph * 5.7 + 1.0) * 0.12;
+    porchOwl.userData.head.rotation.y *= porchOwl.userData.turn || 1;
     const hop = petting ? Math.abs(Math.sin(t * 0.02)) * 0.05 : 0;
     porchOwl.position.y = porchOwl.userData.basePos.y + Math.sin(t * 0.0011) * 0.008 + hop;
-    if (porchOwl.userData.eyes) porchOwl.userData.eyes.scale.y = (t * 0.001) % 5.1 < 0.2 ? 0.1 : 1;
+    const blink = (t * 0.001) % 5.1 < 0.2;
+    if (porchOwl.userData.eyes) porchOwl.userData.eyes.scale.y = blink ? 0.1 : 1;
+    if (porchOwl.userData.lids) porchOwl.userData.lids.visible = blink;
   }
 
   // ----- WEATHER -----
@@ -16650,13 +17818,12 @@ function animate() {
     }
 
     // SNOW ACCUMULATION — fades in while it's snowing, fades out otherwise.
-    // applies to the per-tree snow caps (opacity) and the field tint.
+    // applies to the snow on roofs and things (SNOW CAP) and the field tint.
     const snowingTarget = (active.snow > 0) ? 1 : 0;
     snowAccum += (snowingTarget - snowAccum) * easeK(snowingTarget ? 0.0035 : 0.006);
-    snowAccum = Math.max(0, Math.min(1, snowAccum));
-    for (const cap of snowCaps) {
-      cap.material.opacity = snowAccum;
-    }
+    snowAccum = meadow.on ? meadow.whiteness : Math.max(0, Math.min(1, snowAccum));
+    // the bare patch round the campfire (the meadow melts its own)
+    campMelt.material.opacity = meadow.on ? 0 : snowAccum;
     // snow ground overlay — a white mesh stacked on the grass that fades
     // up to ~0.92 opacity at full accumulation, so snow visibly blankets
     // the ground (just tinting fieldMat barely registered against the
@@ -16783,6 +17950,10 @@ function animate() {
     _shadowTick = 0;
     renderer.shadowMap.needsUpdate = true;
   }
+  shore.clear(camera.position);
+  meadow.frame(frameMs);
+  snowCap.lie(meadow.on ? meadow.snowDepth : snowAccum);     // (after the meadow, whose light it lies in)
+  shore.frame(t);
   if (post) post.render(); else renderer.render(scene, camera);
 }
 </script>
@@ -16795,6 +17966,12 @@ function animate() {
 // parts see earlier parts' declarations. A part's data-weight is roughly how
 // long it takes to build, relative to the others.
 // ==========================================================
+// Which outdoors to start with (see MEADOW): the detailed one in Chrome, Edge
+// and other browsers built on Chromium, where it has been tried. Elsewhere the
+// About panel offers it if the browser has WebGPU. world.html?meadow=fast,
+// balanced, high or off decides it from the address.
+const OUTDOORS = (/[?&]meadow=(fast|balanced|high|off)(&|$)/.exec(location.search) || [])[1]
+  || (navigator.userAgentData ? 'balanced' : 'off');
 (async () => {
   const loading = document.getElementById('loading');
   const meter = loading.querySelector('.bar'), fill = document.getElementById('load-fill');
@@ -16802,8 +17979,10 @@ function animate() {
   const parts = [...document.querySelectorAll('script[type="text/x-world-part"]')];
   // shares of the bar for compiling the shaders and drawing the first frame
   const SHADERS = 150, FIRST_FRAME = 25;
+  const phone = matchMedia('(pointer: coarse)').matches && Math.min(screen.width || innerWidth, screen.height || innerHeight) <= 900;   // (as in QUALITY)
+  const VALLEY = OUTDOORS !== 'off' && navigator.gpu && !phone ? 120 : 0;   // see MEADOW
   const weights = parts.map(p => +p.dataset.weight || 1);
-  const total = weights.reduce((sum, w) => sum + w, SHADERS + FIRST_FRAME);
+  const total = weights.reduce((sum, w) => sum + w, VALLEY + SHADERS + FIRST_FRAME);
   const show = (done, label) => {
     const pct = Math.round(100 * done / total);
     fill.style.transform = `scaleX(${done / total})`;
@@ -16842,6 +18021,13 @@ function animate() {
       done += weights[i];
     }
     if (innerWidth + 'x' + innerHeight !== sizeAtStart) window.dispatchEvent(new Event('resize'));
+    await models.arrive(12000);
+    if (VALLEY) {
+      show(done, 'Opening up the valley');
+      await painted();
+      await meadow.open();
+      done += VALLEY;
+    }
     show(done, 'Warming up the graphics');
     await painted();
     try {
@@ -16867,5 +18053,61 @@ function animate() {
 })();
 </script>
 
+<script>
+{
+  const el = id => document.getElementById(id), detail = {};
+  let was = false;      // was the new outdoors on when last looked at?
+  const button = (row, label, run) => {
+    const b = document.createElement('button');
+    b.type = 'button'; b.textContent = label;
+    b.addEventListener('click', run);
+    return el(row).appendChild(b);
+  };
+  const show = busy => {
+    for (const [name, b] of Object.entries(detail)) {
+      b.setAttribute('aria-pressed', name === (busy || (meadow.on ? meadow.asked : 'off')));
+      b.disabled = !!busy;
+    }
+    el('outdoors-note').textContent = meadow.cannot ? '' : busy && busy !== 'off' ? 'Starting the new outdoors…'
+      : !busy && !meadow.on && meadow.asked !== 'off' ? `The new outdoors is off: ${meadow.why || 'no reason given'}.` : '';
+  };
+  for (const [name, label] of [['fast', 'Fast'], ['balanced', 'Balanced'], ['high', 'High'], ['off', 'Old outdoors']])
+    detail[name] = button('outdoors-detail', label, async () => {
+      if (!window.worldReady || (meadow.on && meadow.asked === name)) return;
+      show(name);
+      try { await meadow.choose(name); } finally { show(); restart(); }
+    });
+  // straight to deep snow, or back to summer, without waiting for it to fall or thaw
+  const season = (weather, snow) => async () => {
+    if (!window.worldReady) return;
+    setWeather(weather);
+    snowAccum = snow;
+    if (meadow.on) await meadow.api.setSnow(snow, 0);
+  };
+  button('outdoors-season', 'Deep snow', season('snow', 1));
+  button('outdoors-season', 'Summer', season('clear', 0));
+  window.addEventListener('world:ready', () => {
+    show();
+    was = meadow.on;
+    el('outdoors-detail').hidden = !!meadow.cannot;      // nothing to choose from there
+  });
+  // how many pictures a second it manages, over the last two seconds
+  let n = 0, since = performance.now();
+  const restart = () => { n = 0; since = performance.now(); el('outdoors-rate').textContent = ''; };
+  requestAnimationFrame(function count(now) {
+    n++;
+    if (now - since >= 2000) {
+      const rate = Math.round(n * 1000 / (now - since));
+      n = 0; since = now;
+      if (window.worldReady) {
+        el('outdoors-rate').textContent = `${rate} frames a second` + (meadow.on ? `, ${Math.round(meadow.detail * 100)}% sharp` : '');
+        if (was && !meadow.on && !detail.off.disabled) show();      // (it gave way by itself)
+        was = meadow.on;
+      }
+    }
+    requestAnimationFrame(count);
+  });
+}
+</script>
 </body>
 </html>
