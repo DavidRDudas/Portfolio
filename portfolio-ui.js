@@ -23,6 +23,7 @@
 
   function destination(project) {
     if (!project.link) return "";
+    if (project.linkText) return project.linkText;
     if (project.link.includes("store.steampowered.com/")) return "View on Steam";
     if (project.link.includes("amazon.com/")) return "Read the book";
     if (project.link.startsWith("./")) return "Try the interactive demo";
@@ -117,7 +118,7 @@
         <p id="${descriptionId}" class="p-desc is-clamped">${esc(project.desc)}</p>
         <button class="desc-toggle" type="button" aria-expanded="false" aria-controls="${descriptionId}" aria-label="Read more about ${esc(project.title)}" hidden>Read more +</button>
         <div class="tags">${project.tech.map(tag => `<span class="tag">${esc(tag)}</span>`).join("")}</div>
-        ${project.link ? `<span class="p-dest">${esc(destination(project))} <span aria-hidden="true">↗</span></span>` : ""}
+        ${project.link ? `<span class="p-dest">${esc(destination(project))} <span aria-hidden="true">↗</span></span>` : project.soon ? `<span class="p-dest">${esc(project.soon)}</span>` : ""}
       </div>
     </article>`;
   }

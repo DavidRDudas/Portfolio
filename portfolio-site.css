@@ -158,7 +158,7 @@ h1,h2,h3{font-family:var(--display);font-weight:700;line-height:.98;letter-spaci
 .p-title a:focus-visible::after,.bento-title a:focus-visible::after{outline:2px solid var(--amber);outline-offset:-2px}
 .p-arrow{flex:none;display:grid;place-items:center;width:34px;height:34px;margin-top:-4px;border-radius:50%;border:1px solid var(--line-2);font-family:var(--sans);font-size:16px;color:var(--ink-2);transition:transform .35s var(--ease),background-color .35s ease,color .35s ease,border-color .35s ease}
 .p-card:hover .p-arrow{transform:rotate(-45deg);background:var(--amber);border-color:var(--amber);color:var(--amber-ink)}
-.p-desc{font-size:15px;line-height:1.62;color:var(--ink-2)}
+.p-desc{font-size:15px;line-height:1.62;color:var(--ink-2);white-space:pre-line}
 .p-desc.is-clamped{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;overflow:hidden}
 .desc-toggle{position:relative;z-index:3;align-self:flex-start;padding:2px 0;border:0;background:none;font-size:13.5px;font-weight:600;color:var(--amber)}
 .desc-toggle:hover{text-decoration:underline;text-underline-offset:3px}
